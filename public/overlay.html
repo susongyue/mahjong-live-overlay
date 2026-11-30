@@ -1,0 +1,1278 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>日麻直播图文层</title>
+<link rel="icon" href="/assets/favicon.svg" type="image/svg+xml">
+<style>
+  :root{
+    --ink:#ffffff;
+    --muted:rgba(255,255,255,.58);
+    --panel:rgba(13,16,20,.88);
+    --edge:rgba(255,255,255,.12);
+    --gold:#E8C15A;
+    --red:#C62828;
+    --ease:cubic-bezier(.22,.9,.28,1);
+  }
+  *{margin:0;padding:0;box-sizing:border-box;}
+  html,body{overflow:hidden;background:transparent;}
+  body{
+    position:relative;width:100vw;height:100vh;
+    font-family:"Microsoft YaHei","PingFang SC","Noto Sans JP","Yu Gothic UI","Hiragino Sans",sans-serif;
+    color:var(--ink);
+    user-select:none;
+    -webkit-font-smoothing:antialiased;
+  }
+  body.demo{background:radial-gradient(circle at 50% 38%, #17564a 0%, #0d332c 55%, #071d19 100%);}
+  .stage{
+    position:absolute;left:50%;top:50%;width:1920px;height:1080px;
+    transform-origin:50% 50%;
+    transform:translate(-50%,-50%) scale(var(--scale,1));
+  }
+
+  /* ---------- 压暗层 ---------- */
+  .scrim{position:absolute;left:0;right:0;pointer-events:none;}
+  .scrim-top{top:0;height:280px;background:linear-gradient(180deg,rgba(0,0,0,.58) 0%,rgba(0,0,0,.26) 55%,rgba(0,0,0,0) 100%);}
+  .scrim-bottom{
+    bottom:0;height:340px;
+    background:linear-gradient(0deg,rgba(0,0,0,.80) 0%,rgba(0,0,0,.46) 48%,rgba(0,0,0,0) 100%);
+  }
+
+  /* ---------- 顶部 HUD ---------- */
+  .hud{
+    position:absolute;left:40px;top:30px;display:flex;align-items:center;gap:24px;
+    height:114px;padding:0 26px 0 16px;
+    background:rgba(9,12,16,.82);border-radius:16px;
+    backdrop-filter:blur(10px);box-shadow:0 14px 38px rgba(0,0,0,.45);
+  }
+  .round-box{
+    display:flex;align-items:center;justify-content:center;
+    width:206px;padding:8px 0;flex:0 0 auto;
+    border:2.5px solid rgba(255,255,255,.92);border-radius:12px;
+  }
+  .rw,.rn,.rj{
+    font-size:56px;font-weight:700;line-height:1;letter-spacing:1px;
+    display:inline-block;text-align:center;
+  }
+  .rw,.rn{font-variant-numeric:tabular-nums;}
+  .rw.bump,.rn.bump{animation:popIn .5s var(--ease);}
+  @keyframes popIn{
+    0%{transform:translateY(-18px);opacity:0;}
+    100%{transform:translateY(0);opacity:1;}
+  }
+  .meta{display:flex;flex-direction:column;gap:8px;flex:0 0 auto;}
+  .m-row{display:flex;align-items:baseline;gap:9px;font-size:23px;color:rgba(255,255,255,.64);}
+  .m-row b{
+    font-size:36px;font-weight:700;color:#fff;line-height:1;min-width:40px;text-align:right;
+    font-family:"Bahnschrift","DIN Alternate",sans-serif;font-variant-numeric:tabular-nums;
+    display:inline-block;
+  }
+  .m-row b.bump{animation:numPop .45s var(--ease);}
+  @keyframes numPop{
+    0%{transform:translateY(-10px);opacity:0;}
+    100%{transform:translateY(0);opacity:1;}
+  }
+  /* 宝牌指示器：固定 5 个位置。未翻开时显示牌背，翻开的那一位翻转成指示牌 */
+  .dora-slot{
+    display:flex;align-items:center;gap:6px;height:88px;
+    padding-left:22px;border-left:1px solid rgba(255,255,255,.16);
+  }
+  .dora-cell{
+    position:relative;width:54px;height:87px;flex:0 0 auto;
+    perspective:620px;
+  }
+  .dora-inner{
+    position:relative;width:100%;height:100%;
+    transform-style:preserve-3d;
+    transition:transform .46s cubic-bezier(.46,.03,.54,.97);
+  }
+  .dora-cell.on .dora-inner{transform:rotateY(180deg);}
+  .dora-cell img{
+    position:absolute;inset:0;width:100%;height:100%;display:block;
+    backface-visibility:hidden;-webkit-backface-visibility:hidden;
+    filter:drop-shadow(0 4px 8px rgba(0,0,0,.55));
+  }
+  .dora-cell .dora-face{transform:rotateY(180deg);}
+  /* 仅首帧就位时不播翻转，避免刷新页面时整排乱翻；翻回（撤销/清空）正常播放 */
+  .dora-slot.noflip .dora-inner{transition:none;}
+  body.noanim .dora-inner{transition:none;}
+
+  /* ---------- 麻将牌 ---------- */
+  .tileimg{
+    width:var(--tw,52px);height:auto;display:block;flex:0 0 auto;
+    filter:drop-shadow(0 4px 8px rgba(0,0,0,.55));
+  }
+  .tile-empty{
+    width:var(--tw,52px);height:calc(var(--tw,52px) * 1.6125);flex:0 0 auto;
+    border:2px dashed rgba(255,255,255,.20);border-radius:6px;background:rgba(255,255,255,.03);
+  }
+  .flip{animation:flipIn .62s cubic-bezier(.34,1.4,.5,1) both;transform-origin:50% 60%;}
+  @keyframes flipIn{
+    0%{transform:rotateY(0deg) scale(.94);}
+    55%{transform:rotateY(90deg) scale(1.02);}
+    100%{transform:rotateY(0deg) scale(1);}
+  }
+
+  /* ---------- 四家 ---------- */
+  .players{position:absolute;left:40px;bottom:44px;display:flex;gap:14px;width:1840px;}
+  /* 每位选手 = 上方听牌行 + 下方卡片；无听牌时听牌行 display:none，卡片仍贴底 */
+  .pwrap{flex:1;min-width:0;display:flex;flex-direction:column;justify-content:flex-end;gap:12px;}
+  .pwrap .pcard{flex:0 0 232px;width:100%;}
+  /* 尺寸按 1080p 观看距离放大一倍；黑底透明度取一半（.82 → .41） */
+  /* 出现/消失只做透明度：空间先瞬时占好再淡入，消失先淡出再收起，不从下方切入 */
+  .pwait{
+    display:flex;align-items:center;gap:2px;height:100px;padding:0 10px;
+    background:rgba(9,12,16,.41);border:1px solid rgba(255,255,255,.13);border-radius:14px;
+    box-shadow:0 12px 30px rgba(0,0,0,.24);backdrop-filter:blur(10px);
+    min-width:0;overflow:hidden;
+    opacity:1;
+    transition:opacity .18s var(--ease);
+  }
+  .pwait.gone{opacity:0;}
+  .pwait[hidden]{display:none;}
+  /* 「听牌」竖排：听在上、牌在下 */
+  .pwait .wl{
+    flex:0 0 auto;font-size:24px;font-weight:700;line-height:1;letter-spacing:2px;
+    color:var(--gold);writing-mode:vertical-rl;text-orientation:upright;
+  }
+  /* 牌面单独一层：换张时只淡出淡入这一层，框体与竖排文字保持稳定 */
+  .pwait .wtiles{
+    display:flex;align-items:center;gap:2px;min-width:0;flex:0 0 auto;
+    transition:opacity .16s var(--ease);
+  }
+  .pwait .wtiles.gone{opacity:0;}
+  .pwait img{width:52px;height:auto;display:block;flex:0 0 auto;}
+  .pwait img[hidden]{display:none;}
+  .pwait .wm{
+    flex:0 0 auto;height:40px;line-height:36px;padding:0 8px;border-radius:8px;
+    background:rgba(232,193,90,.2);border:1px solid rgba(232,193,90,.6);
+    color:var(--gold);font-size:20px;font-weight:700;white-space:nowrap;
+  }
+  .pwait .wm[hidden]{display:none;}
+
+  .pcard{
+    position:relative;height:232px;border-radius:12px;
+    display:flex;align-items:center;background:none;
+    transition:transform .4s var(--ease);
+  }
+  .pcard::before{
+    content:"";position:absolute;left:192px;right:0;top:26px;
+    height:180px;z-index:0;pointer-events:none;
+    background:linear-gradient(90deg, var(--g) 0%, var(--g2) 58%, var(--g3) 100%);
+  }
+  .pcard .ava{
+    position:relative;z-index:1;width:180px;height:180px;margin-left:12px;border-radius:16px 0 0 16px;
+    flex:0 0 auto;overflow:hidden;background:var(--c,#444);
+    display:flex;align-items:center;justify-content:center;
+    box-shadow:0 8px 22px rgba(0,0,0,.38);
+    transition:box-shadow .35s var(--ease);
+  }
+  .pcard .ava .ini{font-size:64px;font-weight:700;color:rgba(255,255,255,.95);}
+  .pcard .ava img{
+    position:absolute;inset:0;width:100%;height:100%;object-fit:cover;
+    display:none;border-radius:inherit;
+  }
+  .pcard .ava.has-img img{display:block;}
+  .pcard .ava.has-img .ini{display:none;}
+
+  .pcard .info{
+    display:flex;flex-direction:column;justify-content:center;
+    padding-left:18px;min-width:0;flex:1;position:relative;z-index:1;
+  }
+  .pcard .team{
+    font-size:18px;line-height:1.35;color:rgba(255,255,255,.80);letter-spacing:.4px;
+    white-space:nowrap;overflow:hidden;text-overflow:ellipsis;
+  }
+  .pcard .name-row{display:flex;align-items:center;gap:10px;margin-top:3px;}
+  .pcard .name{
+    flex:0 1 auto;min-width:0;
+    font-size:36px;font-weight:700;line-height:1.08;letter-spacing:.8px;
+    white-space:nowrap;overflow:hidden;text-overflow:ellipsis;
+  }
+  .pcard .score-line{position:relative;height:84px;display:flex;align-items:center;}
+  .pcard .score-line .score{position:relative;}
+  .pcard .score{
+    font-size:64px;font-weight:700;line-height:1;letter-spacing:-2px;
+    font-family:"Bahnschrift","DIN Alternate","Segoe UI",sans-serif;
+    font-variant-numeric:tabular-nums;
+  }
+  .pcard .score.neg{color:#FF8B7E;}
+
+  .pcard .tags{display:flex;gap:6px;flex:0 0 auto;}
+  .tag{display:none;font-size:17px;font-weight:700;padding:3px 11px;border-radius:6px;letter-spacing:1px;}
+  .tag.riichi{background:#C62828;color:#fff;box-shadow:0 6px 18px rgba(198,40,40,.45);}
+  .pcard.riichi .tag.riichi{display:block;}
+  .tag.riichi.bump{animation:riichiSlam .46s cubic-bezier(.2,1.3,.4,1);}
+
+  /* 亲家：卡片下方的队色粗条（单条，切换时横向滑到新亲家） */
+  .players .dealer-bar{
+    position:absolute;left:12px;bottom:11px;height:10px;width:100px;
+    background:var(--db,#E8C15A);border-radius:5px;
+    opacity:0;transform:translateX(0);pointer-events:none;
+    box-shadow:0 4px 16px rgba(0,0,0,.35);
+    -webkit-mask-image:linear-gradient(90deg,#000 0%,#000 72%,rgba(0,0,0,.28) 100%);
+    mask-image:linear-gradient(90deg,#000 0%,#000 72%,rgba(0,0,0,.28) 100%);
+  }
+  .players.dealer-ready .dealer-bar{
+    transition:transform .55s var(--ease), opacity .32s ease,
+               background-color .45s ease, box-shadow .45s ease;
+  }
+  .players.dealer-on .dealer-bar{opacity:1;}
+  @keyframes riichiSlam{
+    0%{transform:scale(1.9) rotate(-9deg);opacity:0;}
+    55%{transform:scale(.93) rotate(2deg);opacity:1;}
+    100%{transform:scale(1) rotate(0);}
+  }
+
+  .pcard.winner{transform:translateY(-12px);}
+  .pcard.winner .ava{box-shadow:0 0 0 3px var(--c,#fff), 0 0 34px rgba(255,255,255,.28);}
+
+  .score.bump{animation:scorePop .52s var(--ease);}
+  @keyframes scorePop{
+    0%{transform:scale(1);}
+    32%{transform:scale(1.055);}
+    100%{transform:scale(1);}
+  }
+
+  /* 分数变动提示：占用姓名行的位置，2 秒后自动让位 */
+  .delta{
+    position:absolute;right:22px;bottom:100%;z-index:4;
+    font-size:47px;font-weight:700;line-height:1;letter-spacing:-1.2px;
+    font-family:"Bahnschrift","DIN Alternate","Segoe UI",sans-serif;
+    font-variant-numeric:tabular-nums;white-space:nowrap;
+    opacity:0;pointer-events:none;transform-origin:100% 100%;
+  }
+  .delta.show{animation:deltaPop 2.05s var(--ease) forwards;}
+  .delta.up{color:#5CE08C;}
+  .delta.down{color:#FF6B5E;}
+  @keyframes deltaPop{
+    0%{opacity:0;transform:translateY(10px) scale(.9);}
+    9%{opacity:1;transform:none;}
+    78%{opacity:1;transform:none;}
+    100%{opacity:0;transform:translateY(-6px);}
+  }
+
+  /* ---------- 和了：信息隐藏 + 分阶段点数揭示 ---------- */
+  .pcard .team,.pcard .name-row{
+    transition:opacity .26s ease, transform .34s var(--ease);
+  }
+  body.reveal .pcard .team,
+  body.reveal .pcard .name-row,
+  .pcard.peek .team,
+  .pcard.peek .name-row{opacity:0;transform:translateY(-10px);}
+  body.reveal .pcard.reveal-winner::before{filter:brightness(1.32);}
+  body.reveal .pcard.reveal-loser::before{filter:brightness(.62);}
+  body.reveal .players .dealer-bar{opacity:0;}
+
+  .pcard .reveal{
+    position:absolute;right:22px;bottom:100%;z-index:3;
+    display:flex;flex-direction:column;align-items:flex-end;gap:3px;
+    text-align:right;pointer-events:none;
+  }
+  .pcard .reveal .rd{
+    font-weight:700;font-variant-numeric:tabular-nums;line-height:1;
+    opacity:0;transform:translateY(12px) scale(.9);transform-origin:100% 100%;
+    white-space:nowrap;
+  }
+  .pcard .reveal .rd.pot{font-size:29px;letter-spacing:-.4px;}
+  .pcard .reveal .rd.main{
+    font-size:47px;letter-spacing:-1.2px;
+    font-family:"Bahnschrift","DIN Alternate","Segoe UI",sans-serif;
+  }
+  .pcard .reveal .rd.up{color:#5CE08C;}
+  .pcard .reveal .rd.down{color:#FF6B5E;}
+  .pcard .reveal.show .rd.main{animation:rdIn .34s var(--ease) both;}
+  .pcard .reveal.show .rd.pot{animation:rdIn .34s var(--ease) .09s both;}
+  @keyframes rdIn{
+    0%{opacity:0;transform:translateY(14px) scale(.88);}
+    70%{opacity:1;transform:translateY(0) scale(1.03);}
+    100%{opacity:1;transform:none;}
+  }
+
+  /* ---------- 和了演出 ---------- */
+  .result{
+    position:absolute;left:50%;top:236px;transform:translateX(-50%) translateY(16px) scale(.97);
+    width:1080px;opacity:0;pointer-events:none;
+    transition:opacity .3s var(--ease), transform .38s var(--ease);
+  }
+  .result.show{opacity:1;transform:translateX(-50%) translateY(0) scale(1);}
+  .r-frame{
+    background:rgba(9,11,14,.94);border:1px solid rgba(255,255,255,.15);
+    border-radius:14px;overflow:hidden;box-shadow:0 28px 80px rgba(0,0,0,.65);
+  }
+  .r-head{
+    display:flex;align-items:center;gap:16px;padding:15px 30px;
+    background:linear-gradient(90deg,var(--wc,#444) 0%,rgba(20,22,26,0) 62%);
+    border-bottom:1px solid rgba(255,255,255,.10);position:relative;
+  }
+  .r-head::before{
+    content:"";position:absolute;left:0;top:0;bottom:0;width:5px;background:var(--wc,#444);
+  }
+  .r-kind{
+    font-size:22px;font-weight:700;padding:5px 16px;border-radius:6px;
+    background:#fff;color:#111;letter-spacing:2px;
+  }
+  .r-kind.tsumo{background:#2E7D32;color:#fff;}
+  .r-kind.ron{background:#C62828;color:#fff;}
+  .r-kind.draw{background:#546E7A;color:#fff;}
+  .r-who{font-size:35px;font-weight:700;letter-spacing:.5px;}
+  .r-team{font-size:16px;color:var(--muted);align-self:flex-end;padding-bottom:6px;}
+  .r-body{display:flex;padding:20px 30px 24px;gap:26px;align-items:center;}
+  .r-tile{
+    flex:0 0 auto;display:flex;flex-direction:column;align-items:center;gap:9px;
+    opacity:0;transform:translateX(18px) scale(.9);
+  }
+  .result.show .r-tile{animation:tileIn .42s .12s var(--ease) forwards;}
+  @keyframes tileIn{to{opacity:1;transform:translateX(0) scale(1);}}
+  .r-tile .cap{font-size:13px;color:var(--muted);letter-spacing:3px;}
+  .r-yaku{flex:1;display:flex;flex-direction:column;gap:8px;min-height:132px;justify-content:center;}
+  .r-yaku li{display:flex;align-items:baseline;list-style:none;opacity:0;transform:translateX(-12px);}
+  .result.show .r-yaku li{animation:yakuIn .32s var(--ease) forwards;}
+  @keyframes yakuIn{to{opacity:1;transform:translateX(0);}}
+  .r-yaku .yk{font-size:24px;color:#EDEDED;}
+  .r-yaku .yh{
+    margin-left:auto;font-size:21px;color:var(--gold);font-variant-numeric:tabular-nums;
+    padding-left:20px;font-weight:600;
+  }
+  /* 模块化：每个役种一张独立小卡，多个并排流式换行 */
+  .r-yaku.chips{flex-direction:row;flex-wrap:wrap;align-content:center;justify-content:flex-start;gap:10px 12px;}
+  .r-yaku.chips li{
+    display:inline-flex;align-items:baseline;gap:10px;
+    padding:8px 15px;border-radius:9px;
+    background:rgba(255,255,255,.06);border:1px solid rgba(255,255,255,.10);
+    transform:translateY(8px);
+  }
+  .r-yaku.chips .yh{margin-left:0;padding-left:0;font-size:21px;}
+  .r-score{
+    width:330px;flex:0 0 auto;border-left:1px solid rgba(255,255,255,.12);padding-left:28px;
+    display:flex;flex-direction:column;justify-content:center;align-items:flex-start;
+  }
+  .r-hanfu{font-size:24px;color:var(--muted);font-variant-numeric:tabular-nums;}
+  .r-hanfu b{color:#fff;font-size:29px;}
+  .r-honba{
+    font-style:normal;font-size:18px;font-weight:600;letter-spacing:.5px;
+    color:var(--gold);margin-left:8px;white-space:nowrap;
+  }
+  .r-limit .r-honba{font-size:15px;letter-spacing:0;color:rgba(26,18,0,.68);margin-left:6px;}
+  .r-points{
+    font-size:94px;font-weight:700;line-height:1.04;letter-spacing:-3px;
+    font-family:"Bahnschrift","DIN Alternate","Segoe UI",sans-serif;
+    font-variant-numeric:tabular-nums;text-shadow:0 4px 24px rgba(0,0,0,.5);
+  }
+  .r-limit{
+    display:inline-block;margin-top:2px;font-size:18px;letter-spacing:3px;font-weight:700;
+    color:#1a1200;background:var(--gold);padding:2px 12px;border-radius:4px;
+  }
+  .r-limit.is-yakuman{
+    font-size:26px;letter-spacing:4px;padding:6px 18px;border-radius:6px;
+    box-shadow:0 0 34px rgba(232,193,90,.45), 0 6px 20px rgba(0,0,0,.35);
+  }
+  .r-pay{margin-top:12px;font-size:18px;color:var(--muted);font-variant-numeric:tabular-nums;}
+  .r-pay span{color:#fff;}
+  .r-pay .hb{
+    font-style:normal;font-size:14px;font-weight:600;color:var(--gold);
+    margin-left:2px;font-variant-numeric:tabular-nums;
+  }
+  .r-pay em{font-style:normal;color:rgba(255,255,255,.22);margin:0 7px;}
+  .r-pay .all{
+    font-style:normal;font-size:.8em;letter-spacing:.14em;
+    color:rgba(255,255,255,.55);margin-left:3px;
+  }
+
+  /* ---------- 结算：头像 / 自风徽标 ---------- */
+  .r-frame{position:relative;}
+  .r-ava{
+    position:relative;width:52px;height:52px;border-radius:50%;overflow:hidden;flex:0 0 auto;
+    background:rgba(255,255,255,.10);border:2px solid rgba(255,255,255,.22);
+    display:flex;align-items:center;justify-content:center;
+  }
+  .r-ava img{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;display:none;}
+  .r-ava.has-img img{display:block;}
+  .r-ava.has-img .ini{display:none;}
+  .r-ava .ini{font-size:23px;font-weight:700;font-style:normal;color:rgba(255,255,255,.92);}
+  .r-badge{
+    font-size:17px;font-weight:600;letter-spacing:1px;padding:3px 11px;border-radius:6px;
+    background:rgba(255,255,255,.10);border:1px solid rgba(255,255,255,.20);
+    color:rgba(255,255,255,.86);white-space:nowrap;flex:0 0 auto;
+  }
+  /* 亲家高亮：亲/子点数差一倍，这一眼必须看得出来 */
+  .r-badge.dealer{
+    background:rgba(232,193,90,.20);border-color:rgba(232,193,90,.60);color:var(--gold);
+  }
+
+  /* ---------- 结算：役种小计 ---------- */
+  .r-yaku-wrap{flex:1;min-width:0;display:flex;flex-direction:column;justify-content:center;gap:10px;}
+  .r-yaku-wrap .r-yaku{flex:0 1 auto;}
+  .r-yaku-sum{
+    font-size:16px;letter-spacing:.5px;color:rgba(255,255,255,.55);
+    font-variant-numeric:tabular-nums;
+  }
+  .r-yaku-sum b{color:rgba(255,255,255,.85);font-weight:600;}
+
+  /* ---------- 结算：合计标签 ---------- */
+  .r-cap{
+    font-size:12px;font-weight:600;letter-spacing:3px;color:rgba(255,255,255,.45);
+    margin-top:4px;
+  }
+
+  /* ---------- 结算：逐家支付（谁扣多少，比合计更该看清） ---------- */
+  .r-pay{
+    margin-top:12px;width:100%;display:flex;flex-direction:column;gap:5px;
+    font-variant-numeric:tabular-nums;
+  }
+  .r-pay .row{display:flex;align-items:baseline;gap:8px;}
+  .r-pay .seat{flex:0 0 auto;width:17px;font-size:14px;color:rgba(255,255,255,.40);}
+  .r-pay .nm{
+    flex:1;min-width:0;font-size:19px;color:rgba(255,255,255,.74);
+    overflow:hidden;text-overflow:ellipsis;white-space:nowrap;
+  }
+  .r-pay .tag{
+    flex:0 0 auto;font-size:12px;font-weight:600;letter-spacing:.5px;padding:1px 6px;
+    border-radius:4px;background:rgba(198,40,40,.30);border:1px solid rgba(255,120,110,.45);
+    color:#FFB4AB;
+  }
+  .r-pay .amt{
+    flex:0 0 auto;font-size:25px;font-weight:700;letter-spacing:-.5px;color:#FF6B5E;
+  }
+
+  /* ---------- 结算：清屏倒计时进度线 ---------- */
+  .r-cd{position:absolute;left:0;right:0;bottom:0;height:3px;background:rgba(255,255,255,.08);}
+  .r-cd i{
+    display:block;height:100%;width:100%;background:var(--gold);opacity:.9;
+    transform:scaleX(0);transform-origin:left center;
+  }
+  @keyframes cdShrink{from{transform:scaleX(1);}to{transform:scaleX(0);}}
+  body.noanim .r-cd{display:none;}
+
+  body.noanim *{animation:none !important;transition:none !important;}
+  body.noanim .r-yaku li{opacity:1 !important;transform:none !important;}
+  body.noanim .r-tile{opacity:1 !important;transform:none !important;}
+  body.noanim .pcard .reveal .rd{animation:none !important;opacity:1;transform:none;}
+  body.noanim .delta{display:none;}
+  body.noanim .pcard .team,body.noanim .pcard .name-row{transition:none;}
+</style>
+</head>
+<body>
+<div class="stage">
+  <div class="scrim scrim-top"></div>
+  <div class="scrim scrim-bottom"></div>
+
+  <div class="hud" id="hud">
+    <div class="round-box">
+      <span class="rw" id="rw">东</span><span class="rn" id="rn">1</span><span class="rj">局</span>
+    </div>
+    <div class="meta">
+      <div class="m-row"><b id="honba">0</b><span>本场</span></div>
+      <div class="m-row"><b id="kyoutaku">0</b><span>供托</span></div>
+    </div>
+    <div class="dora-slot" id="doraSlot"></div>
+  </div>
+
+  <div class="result" id="result">
+    <div class="r-frame">
+      <div class="r-head" id="rHead">
+        <span class="r-kind" id="rKind">自摸</span>
+        <span class="r-ava" id="rAva"><i class="ini" id="rAvaIni"></i><img id="rAvaImg" alt=""></span>
+        <span class="r-who" id="rWho">—</span>
+        <span class="r-badge" id="rSeat" style="display:none"></span>
+        <span class="r-team" id="rTeam"></span>
+      </div>
+      <div class="r-body" id="rBody">
+        <div class="r-tile" id="rTile"></div>
+        <div class="r-yaku-wrap">
+          <ul class="r-yaku" id="rYaku"></ul>
+          <div class="r-yaku-sum" id="rYakuSum"></div>
+        </div>
+        <div class="r-score">
+          <div class="r-hanfu" id="rHanfu"></div>
+          <div class="r-cap">合计</div>
+          <div class="r-points" id="rPoints">0</div>
+          <span class="r-limit" id="rLimit" style="display:none"></span>
+          <div class="r-pay" id="rPay"></div>
+        </div>
+      </div>
+      <div class="r-cd"><i id="rCd"></i></div>
+    </div>
+  </div>
+
+  <div class="players" id="players"></div>
+</div>
+
+<script nonce="__CSP_NONCE__">
+const $ = (id) => document.getElementById(id);
+const WIND_CN = {E:'东', S:'南', W:'西', N:'北'};
+const esc = (value) => String(value == null ? '' : value).replace(/[&<>"']/g, (c) => ({
+  '&':'&amp;', '<':'&lt;', '>':'&gt;', '"':'&quot;', "'":'&#39;'
+}[c]));
+const safeTile = (value) => /^(?:[mps][1-9]r?|z[1-7])$/.test(String(value || '')) ? String(value) : '';
+function tileHTML(id, size){
+  if(id === null || id === undefined || id === ''){
+    return `<div class="tile-empty" style="--tw:${Number(size) || 0}px"></div>`;
+  }
+  const tile = safeTile(id);
+  if(!tile) return '';
+  return `<img class="tileimg" src="/assets/tiles/${tile}.png" style="--tw:${Number(size) || 0}px" alt="" draggable="false">`;
+}
+
+/* ---------- 宝牌指示器：5 个固定槽位 ----------
+   空槽显示牌背；有指示牌时翻面（rotateY 180°）。
+   DOM 常驻不重建，只有「背面 → 正面」的槽位会播翻转，位置与后台顺序一一对应。 */
+const DORA_SLOTS = 5;
+let doraBound = false;
+
+/* 预载牌面与牌背：翻开时不出现空白过渡帧 */
+(function preloadTiles(){
+  ['m', 'p', 's'].forEach((k) => {
+    for(let i = 1; i <= 9; i++){ const im = new Image(); im.src = `/assets/tiles/${k}${i}.png`; }
+  });
+  for(let i = 1; i <= 7; i++){ const im = new Image(); im.src = `/assets/tiles/z${i}.png`; }
+  const b = new Image(); b.src = '/assets/tiles/back.png';
+})();
+
+function ensureDoraCells(slot){
+  if(slot.children.length === DORA_SLOTS) return;
+  slot.classList.add('noflip');
+  slot.innerHTML = '';
+  for(let i = 0; i < DORA_SLOTS; i++){
+    const cell = document.createElement('div');
+    cell.className = 'dora-cell';
+    cell.innerHTML = '<div class="dora-inner">'
+      + '<img class="dora-back" src="/assets/tiles/back.png" alt="" draggable="false">'
+      + '<img class="dora-face" alt="" draggable="false">'
+      + '</div>';
+    slot.appendChild(cell);
+  }
+  doraBound = false;
+}
+
+function renderDoraSlot(s){
+  const slot = $('doraSlot');
+  if(!slot) return;
+  ensureDoraCells(slot);
+  const doras = (Array.isArray(s.doras) ? s.doras : []).slice(0, DORA_SLOTS);
+
+  for(let i = 0; i < DORA_SLOTS; i++){
+    const cell = slot.children[i];
+    const face = cell.querySelector('.dora-face');
+    const id = safeTile(doras[i]);
+    if(face.dataset.tile !== id){
+      face.dataset.tile = id;
+      if(id){
+        face.src = `/assets/tiles/${id}.png`;
+        face.alt = id;
+      }
+      /* 撤回时故意保留上一张的图：翻回动画的前半程正面仍可见，不会闪白 */
+    }
+    /* 双向翻转：新增翻到正面，撤回 / 清空翻回背面 */
+    cell.classList.toggle('on', !!id);
+  }
+
+  /* 首帧：布局与 class 就位后再恢复过渡，避免刷新时整排翻一次 */
+  if(!doraBound){
+    doraBound = true;
+    requestAnimationFrame(() => requestAnimationFrame(() => slot.classList.remove('noflip')));
+  }
+}
+
+const playersEl = $('players');
+const cards = [];
+const shownScores = [];
+let lastResultStamp = 0;
+let lastResultSig = '';
+let pointsRaf = 0;
+let lastRoundKey = '';
+
+/* ---------- 和了点数的分阶段揭示 ---------- */
+let revealStamp = 0;
+const reveal = { active: false, timers: [] };
+const revealDone = new Set();
+const pendingScores = {};
+
+for(let i = 0; i < 4; i++){
+  const wrap = document.createElement('div');
+  wrap.className = 'pwrap';
+
+  const wrow = document.createElement('div');
+  wrow.className = 'pwait';
+  wrow.hidden = true;
+  wrap.appendChild(wrow);
+
+  const el = document.createElement('div');
+  el.className = 'pcard';
+  el.innerHTML = `
+    <div class="ava"><span class="ini"></span><img alt=""></div>
+    <div class="info">
+      <div class="team"></div>
+      <div class="name-row">
+        <div class="name"></div>
+        <div class="tags"><span class="tag riichi">立直</span></div>
+      </div>
+      <div class="score-line">
+        <div class="score"></div>
+        <div class="reveal"><span class="rd pot"></span><span class="rd main"></span></div>
+        <div class="delta"></div>
+      </div>
+    </div>`;
+  wrap.appendChild(el);
+  playersEl.appendChild(wrap);
+  cards.push({
+    root: el,
+    waitRow: wrow,
+    waitKey: '',
+    ava: el.querySelector('.ava'),
+    avaImg: el.querySelector('.ava img'),
+    ini: el.querySelector('.ini'),
+    team: el.querySelector('.team'),
+    name: el.querySelector('.name'),
+    score: el.querySelector('.score'),
+    tagRiichi: el.querySelector('.tag.riichi'),
+    reveal: el.querySelector('.reveal'),
+    revealPot: el.querySelector('.reveal .pot'),
+    revealMain: el.querySelector('.reveal .main'),
+    delta: el.querySelector('.delta'),
+    peekTimer: 0,
+    scoreRaf: 0,
+  });
+  shownScores[i] = null;
+}
+
+/* ---------- 亲家粗条（单条，随亲家滑动） ---------- */
+const dealerBar = document.createElement('div');
+dealerBar.className = 'dealer-bar';
+playersEl.appendChild(dealerBar);
+let dealerBarReady = false;
+
+function placeDealerBar(s){
+  const idx = s.dealerIndex | 0;
+  const card = cards[idx] && cards[idx].root;
+  if(!card) return;
+  dealerBar.style.width = (card.offsetWidth - 12) + 'px';
+  dealerBar.style.transform = `translateX(${card.offsetLeft}px)`;
+  dealerBar.style.setProperty('--db', (s.players[idx] && s.players[idx].color) || '#E8C15A');
+  playersEl.classList.add('dealer-on');
+  if(!dealerBarReady){
+    dealerBarReady = true;
+    requestAnimationFrame(() => playersEl.classList.add('dealer-ready'));
+  }
+}
+
+function animateScore(index, from, to){
+  const card = cards[index];
+  const node = card.score;
+  if(card.scoreRaf) cancelAnimationFrame(card.scoreRaf);
+  node.classList.remove('bump');
+  void node.offsetWidth;
+  node.classList.add('bump');
+  const dur = 620;
+  const start = performance.now();
+  const step = (t) => {
+    const k = Math.min(1, (t - start) / dur);
+    const e = 1 - Math.pow(1 - k, 3);
+    node.textContent = Math.round(from + (to - from) * e).toLocaleString('en-US');
+    if(k < 1){
+      card.scoreRaf = requestAnimationFrame(step);
+    }else{
+      card.scoreRaf = 0;
+      node.textContent = to.toLocaleString('en-US');
+    }
+  };
+  card.scoreRaf = requestAnimationFrame(step);
+}
+
+/* ---------- 和了揭示 ---------- */
+function revealClearTimers(){
+  reveal.timers.forEach((t) => clearTimeout(t));
+  reveal.timers = [];
+}
+
+function revealBlank(c){
+  c.reveal.classList.remove('show');
+  c.revealMain.textContent = '';
+  c.revealMain.className = 'rd main';
+  c.revealPot.textContent = '';
+  c.revealPot.className = 'rd pot';
+  c.revealPot.style.display = 'none';
+}
+
+function revealBegin(){
+  revealClearTimers();
+  reveal.active = true;
+  revealDone.clear();
+  document.body.classList.add('reveal');
+  cards.forEach((c) => {
+    c.root.classList.remove('reveal-winner', 'reveal-loser', 'peek');
+    clearTimeout(c.peekTimer);
+    c.delta.classList.remove('show');
+    revealBlank(c);
+  });
+}
+
+function revealApplyScore(i){
+  revealDone.add(i);
+  const target = pendingScores[i];
+  if(target === undefined) return;
+  delete pendingScores[i];
+  cards[i].score.classList.toggle('neg', target < 0);
+  if(shownScores[i] === null){
+    shownScores[i] = target;
+    cards[i].score.textContent = target.toLocaleString('en-US');
+    return;
+  }
+  if(Math.abs(target - shownScores[i]) < 1) return;
+  animateScore(i, shownScores[i], target);
+  shownScores[i] = target;
+}
+
+function flushPendingScores(){
+  Object.keys(pendingScores).forEach((k) => {
+    const i = +k;
+    const t = pendingScores[k];
+    delete pendingScores[k];
+    shownScores[i] = t;
+    cards[i].score.textContent = t.toLocaleString('en-US');
+    cards[i].score.classList.toggle('neg', t < 0);
+  });
+  revealDone.clear();
+}
+
+function revealReset(){
+  revealClearTimers();
+  reveal.active = false;
+  revealDone.clear();
+  document.body.classList.remove('reveal');
+  cards.forEach((c) => {
+    c.root.classList.remove('reveal-winner', 'reveal-loser');
+    revealBlank(c);
+  });
+}
+
+function revealPlay(s){
+  const r = s.result;
+  const w = r.winner;
+  const pot = r.pot || 0;
+  const gain = (r.deltas && r.deltas[w] != null) ? r.deltas[w] : ((r.total || 0) + pot);
+  const main = gain - pot;
+  revealStamp = s.resultStamp;
+
+  cards[w].root.classList.add('reveal-winner');
+  for(let i = 0; i < 4; i++){ if(i !== w) cards[i].root.classList.add('reveal-loser'); }
+
+  const showWinner = () => {
+    const c = cards[w];
+    c.revealMain.textContent = '+' + main.toLocaleString('en-US');
+    c.revealMain.className = 'rd main up';
+    if(pot > 0){
+      c.revealPot.textContent = '+' + pot.toLocaleString('en-US');
+      c.revealPot.style.display = '';
+    }
+    c.reveal.classList.add('show');
+    revealApplyScore(w);
+  };
+
+  const showLosers = () => {
+    let k = 0;
+    for(let i = 0; i < 4; i++){
+      if(i === w) continue;
+      const val = (r.deltas && r.deltas[i]) || 0;
+      const delay = k * 130;
+      k++;
+      if(!val) continue;
+      reveal.timers.push(setTimeout(() => {
+        const c = cards[i];
+        c.revealMain.textContent = val.toLocaleString('en-US');
+        c.revealMain.className = 'rd main down';
+        c.reveal.classList.add('show');
+        revealApplyScore(i);
+      }, delay));
+    }
+  };
+
+  if(document.body.classList.contains('noanim')){
+    showWinner();
+    showLosers();
+    return;
+  }
+  reveal.timers.push(setTimeout(showWinner, 460));
+  reveal.timers.push(setTimeout(showLosers, 1160));
+}
+
+function flashDelta(i, delta){
+  if(!delta || reveal.active) return;
+  const c = cards[i];
+  clearTimeout(c.peekTimer);
+  c.root.classList.add('peek');
+  c.delta.textContent = (delta > 0 ? '+' : '') + delta.toLocaleString('en-US');
+  c.delta.className = 'delta ' + (delta > 0 ? 'up' : 'down');
+  void c.delta.offsetWidth;
+  c.delta.classList.add('show');
+  c.peekTimer = setTimeout(() => {
+    c.root.classList.remove('peek');
+    c.delta.classList.remove('show');
+  }, 2000);
+}
+
+function bump(el){
+  if(!el) return;
+  el.classList.remove('bump');
+  void el.offsetWidth;
+  el.classList.add('bump');
+}
+
+function hexA(hex, a){
+  const h = (hex || '#888888').replace('#','');
+  const n = parseInt(h.length === 3 ? h.split('').map(c=>c+c).join('') : h, 16);
+  return `rgba(${(n>>16)&255},${(n>>8)&255},${n&255},${a})`;
+}
+
+/* ---------- 听牌行 ----------
+ * 三态：
+ *   隐藏 → 显示：先占位（高度立刻到位、不做高度过渡），整行再淡入；
+ *   可见 → 换张：听牌框与竖排文字不动，只让牌面淡出 → 换内容 → 淡入；
+ *   可见 → 清空：整行原地淡出，淡出结束后才收起。
+ */
+const WAIT_FADE = 180;   // 整行出现 / 收起的淡入淡出时长
+const WAIT_TILE = 160;   // 换张时牌面淡出的等待，略短于 .16s 过渡
+
+function nextFrame(fn){
+  if(window.requestAnimationFrame) requestAnimationFrame(fn);
+  else setTimeout(fn, 16);
+}
+
+function updateWaitRow(row, waits){
+  const list = (Array.isArray(waits) ? waits : []).map(safeTile).filter(Boolean);
+  const key = list.join(',');
+  if(key === (row.dataset.key || '') && !row.hidden) return;
+  clearTimeout(row._waitT);
+  row.dataset.key = key;
+
+  if(!list.length){
+    if(row.hidden) return;
+    row.classList.add('gone');
+    row._waitT = setTimeout(() => {
+      row.hidden = true;
+      row.classList.remove('gone');
+      row.innerHTML = '';
+    }, WAIT_FADE);
+    return;
+  }
+
+  if(row.hidden){
+    /* 先占位：空间立刻到位，透明度仍为 0，下一帧再淡入 */
+    row.hidden = false;
+    row.classList.add('gone');
+    paintWaitRow(row, list);
+    nextFrame(() => { if(row.dataset.key === key) row.classList.remove('gone'); });
+    return;
+  }
+
+  /* 可见但换张：框体不动，只让牌面这一层淡出 → 换内容 → 淡入 */
+  const box = row.querySelector('.wtiles');
+  if(!box){ paintWaitRow(row, list); return; }
+  box.classList.add('gone');
+  row._waitT = setTimeout(() => {
+    paintWaitRow(row, list);
+    nextFrame(() => { if(row.dataset.key === key) box.classList.remove('gone'); });
+  }, WAIT_TILE);
+}
+
+/* 只负责内容与折叠：一行放不下时优先铺满，其余折成「+N」。
+   标签与牌面容器都是常驻元素（只重建里面的牌），换张时才能只淡出牌面这一层。 */
+function paintWaitRow(row, list){
+  let label = row.querySelector('.wl');
+  if(!label){
+    label = document.createElement('span');
+    label.className = 'wl';
+    label.textContent = '听牌';
+    row.appendChild(label);
+  }
+  let box = row.querySelector('.wtiles');
+  if(!box){
+    box = document.createElement('span');
+    box.className = 'wtiles';
+    row.appendChild(box);
+  }
+  box.innerHTML = '';
+
+  const imgs = list.map((t) => {
+    const img = document.createElement('img');
+    img.src = `/assets/tiles/${t}.png`;
+    img.alt = '';
+    img.draggable = false;
+    box.appendChild(img);
+    return img;
+  });
+
+  const more = document.createElement('span');
+  more.className = 'wm';
+  more.hidden = true;
+  box.appendChild(more);
+
+  const cs = getComputedStyle(row);
+  const bcs = getComputedStyle(box);
+  /* 边框固定 1px（不再过渡），offsetWidth 与内容宽度一致 */
+  const avail = row.offsetWidth - 2 - parseFloat(cs.paddingLeft || 0) - parseFloat(cs.paddingRight || 0);
+  const rowGap = parseFloat(cs.columnGap) || 2;
+  const gap = parseFloat(bcs.columnGap) || rowGap;
+  const tw = imgs[0].offsetWidth || 26;
+  const labelW = label.offsetWidth + rowGap;
+
+  if(labelW + list.length * tw + (list.length - 1) * gap <= avail) return;
+
+  more.hidden = false;
+  more.textContent = '+' + list.length;
+  const bw = more.offsetWidth;
+  let k = Math.floor((avail - labelW - bw) / (tw + gap));
+  k = Math.max(0, Math.min(list.length - 1, k));
+  /* 角标从「+总数」缩成「+N」后会变窄，把省出的宽度还给牌，最多再迭代两次 */
+  for(let pass = 0; pass < 2; pass++){
+    imgs.forEach((img, i) => { img.hidden = i >= k; });
+    more.textContent = '+' + (list.length - k);
+    const bw2 = more.offsetWidth;
+    const k2 = Math.max(0, Math.min(list.length - 1, Math.floor((avail - labelW - bw2) / (tw + gap))));
+    if(k2 <= k) break;
+    k = k2;
+  }
+  imgs.forEach((img, i) => { img.hidden = i >= k; });
+  more.textContent = '+' + (list.length - k);
+}
+
+/* 舞台被等比缩放时布局宽度不变；窗口尺寸变化仍重算一次，防止字体/滚动条影响 */
+function relayoutWaitRows(){
+  cards.forEach((c) => {
+    if(c.waitRow.hidden) return;
+    const list = (c.waitRow.dataset.key || '').split(',').filter(Boolean);
+    if(list.length) paintWaitRow(c.waitRow, list);
+  });
+}
+window.addEventListener('resize', () => requestAnimationFrame(relayoutWaitRows));
+if(document.fonts) document.fonts.ready.then(() => relayoutWaitRows());
+
+function render(s){
+  const roundKey = s.roundWind + s.roundNum;
+  const roundChanged = lastRoundKey && roundKey !== lastRoundKey;
+  lastRoundKey = roundKey;
+
+  const res0 = s.result;
+  const isWin = !!(res0 && res0.type === 'win');
+  const newWin = isWin && !!s.resultStamp && s.resultStamp !== revealStamp;
+
+  if(!isWin && reveal.active){
+    flushPendingScores();
+    revealReset();
+  }
+  if(newWin) revealBegin();
+
+  const rw = $('rw'), rn = $('rn');
+  if(rw.textContent !== (WIND_CN[s.roundWind] || '东')) rw.textContent = WIND_CN[s.roundWind] || '东';
+  if(rn.textContent !== String(s.roundNum)) rn.textContent = s.roundNum;
+  if(roundChanged){ bump(rw); bump(rn); }
+
+  const hb = $('honba'), kt = $('kyoutaku');
+  if(hb.textContent !== String(s.honba)){ hb.textContent = s.honba; bump(hb); }
+  if(kt.textContent !== String(s.kyoutaku)){ kt.textContent = s.kyoutaku; bump(kt); }
+
+  // 宝牌指示器：固定 5 槽，未翻开为牌背
+  renderDoraSlot(s);
+
+  s.players.forEach((p, i) => {
+    const c = cards[i];
+    const col = p.color || '#5A6472';
+    c.root.style.setProperty('--c', col);
+    c.root.style.setProperty('--g', hexA(col, .55));
+    c.root.style.setProperty('--g2', hexA(col, .44));
+    c.root.style.setProperty('--g3', hexA(col, .055));
+
+    if(c.ava.dataset.src !== (p.avatar || '')){
+      c.ava.dataset.src = p.avatar || '';
+      if(p.avatar){
+        c.avaImg.src = p.avatar;
+        c.ava.classList.add('has-img');
+      }else{
+        c.avaImg.removeAttribute('src');
+        c.ava.classList.remove('has-img');
+      }
+    }
+    c.ini.textContent = p.name.replace(/\s/g, '').slice(0, 1);
+    c.team.textContent = p.team;
+    c.name.textContent = p.name.replace(/\s+/g, '');
+    const wasRiichi = c.root.classList.contains('riichi');
+    c.root.classList.toggle('riichi', !!p.riichi);
+    c.root.classList.toggle('dealer', i === s.dealerIndex);
+
+    /* 听牌：只显示已保存内容，未保存时整行不出现；放不下折叠成 +N */
+    const waits = Array.isArray(p.waits) ? p.waits : [];
+    const wkey = waits.join(',');
+    if(c.waitKey !== wkey){
+      c.waitKey = wkey;
+      updateWaitRow(c.waitRow, waits);
+    }
+    if(shownScores[i] !== null && p.riichi && !wasRiichi) bump(c.tagRiichi);
+    c.score.classList.toggle('neg', p.score < 0);
+
+    if(shownScores[i] === null){
+      shownScores[i] = p.score;
+      c.score.textContent = p.score.toLocaleString('en-US');
+    }else if(shownScores[i] !== p.score){
+      if(reveal.active && !revealDone.has(i)){
+        pendingScores[i] = p.score;
+      }else{
+        animateScore(i, shownScores[i], p.score);
+        flashDelta(i, p.score - shownScores[i]);
+        shownScores[i] = p.score;
+      }
+    }
+  });
+
+  placeDealerBar(s);
+
+  if(newWin) revealPlay(s);
+
+  renderResult(s);
+
+  s.players.forEach((p, i) => {
+    cards[i].root.classList.toggle('winner', !!(s.result && s.result.type === 'win' && s.result.winner === i));
+  });
+}
+
+/* 座次风：与面板同一口径（亲家为东，逆序排列） */
+const SEAT_WIND = ['东', '南', '西', '北'];
+const seatWindOf = (i, dealerIndex) => SEAT_WIND[(i - dealerIndex + 4) % 4];
+
+/* 清屏倒计时进度线：按「自动清屏时长 - 已过去的时间」精确起跑，
+   重连进来也不会从满格重新算；关掉自动清屏则不显示 */
+function startCd(s){
+  const el = $('rCd');
+  if(!el) return;
+  el.style.animation = 'none';
+  void el.offsetWidth;
+  const ms = Number(s.autoClear) || 0;
+  const stamp = Number(s.resultStamp) || 0;
+  const left = ms > 0 ? Math.max(0, ms - (Date.now() - stamp)) : 0;
+  if(!s.result || left <= 0 || document.body.classList.contains('noanim')){
+    el.style.display = 'none';
+    return;
+  }
+  el.style.display = '';
+  el.style.animation = 'cdShrink ' + left + 'ms linear forwards';
+}
+
+function renderResult(s){
+  const box = $('result');
+  const r = s.result;
+  if(!r){
+    box.classList.remove('show');
+    if(pointsRaf){ cancelAnimationFrame(pointsRaf); pointsRaf = 0; }
+    lastResultSig = '';
+    return;
+  }
+  const sig = `${s.resultStamp}|${JSON.stringify(r)}`;
+  if(sig === lastResultSig){
+    box.classList.add('show');
+    return;
+  }
+  if(pointsRaf){ cancelAnimationFrame(pointsRaf); pointsRaf = 0; }
+  lastResultSig = sig;
+  const stampChanged = s.resultStamp !== lastResultStamp;
+  lastResultStamp = s.resultStamp;
+
+  const head = $('rHead');
+  const kind = $('rKind');
+  const tileBox = $('rTile');
+  const yaku = $('rYaku');
+
+  if(r.type === 'draw'){
+    head.style.setProperty('--wc', '#546E7A');
+    kind.textContent = '流局';
+    kind.className = 'r-kind draw';
+    $('rWho').textContent = '听牌 ' + r.tenpaiCount + ' 家';
+    $('rTeam').textContent = '';
+    tileBox.style.display = 'none';
+    yaku.innerHTML = '';
+    yaku.classList.remove('chips');
+    yaku.style.flexDirection = 'row';
+    yaku.style.gap = '12px';
+    yaku.style.minHeight = '0';
+    s.players.forEach((p, i) => {
+      const li = document.createElement('li');
+      li.style.cssText = 'flex:1;display:flex;flex-direction:column;align-items:center;gap:6px;opacity:1;transform:none;';
+      li.innerHTML = `<span style="font-size:15px;color:rgba(255,255,255,.6)">${esc(p.name)}</span>
+        <b style="font-size:25px;color:${r.tenpai[i] ? '#7CE0A8' : 'rgba(255,255,255,.42)'}">${r.tenpai[i] ? '听牌' : '未听'}</b>
+        <b style="font-size:22px;font-variant-numeric:tabular-nums;color:${r.deltas[i] >= 0 ? '#7CE0A8' : '#FF8A7E'}">${r.deltas[i] > 0 ? '+' : ''}${r.deltas[i].toLocaleString('en-US')}</b>`;
+      yaku.appendChild(li);
+    });
+    $('rBody').querySelector('.r-score').style.display = 'none';
+    $('rAva').style.display = 'none';
+    $('rSeat').style.display = 'none';
+    $('rYakuSum').textContent = '';
+    $('rYakuSum').style.display = 'none';
+    box.classList.add('show');
+    startCd(s);
+    return;
+  }
+
+  const w = s.players[r.winner];
+  head.style.setProperty('--wc', w.color);
+  kind.textContent = r.isTsumo ? '自摸' : '荣和';
+  kind.className = 'r-kind ' + (r.isTsumo ? 'tsumo' : 'ron');
+  $('rWho').textContent = w.name;
+  $('rTeam').textContent = w.team;
+
+  /* 头像 + 自风/亲 徽标：观众第一眼要能确认「谁、东南西北哪一家」，
+     亲家还要一眼看出「亲」——亲/子同样的和了，点数差一倍 */
+  const dIdx = r.dealerIndex != null ? r.dealerIndex : s.dealerIndex;
+  const isDealer = r.winner === dIdx;
+  const ava = $('rAva');
+  const avaImg = $('rAvaImg');
+  ava.style.display = '';
+  $('rAvaIni').textContent = String(w.name || '?').trim().charAt(0) || '?';
+  if(w.avatar){
+    avaImg.src = w.avatar;
+    ava.classList.add('has-img');
+  }else{
+    avaImg.removeAttribute('src');
+    ava.classList.remove('has-img');
+  }
+  const seatEl = $('rSeat');
+  seatEl.style.display = '';
+  seatEl.textContent = isDealer ? seatWindOf(r.winner, dIdx) + ' · 亲' : seatWindOf(r.winner, dIdx);
+  seatEl.classList.toggle('dealer', isDealer);
+
+  if(r.winTile){
+    tileBox.style.display = '';
+    tileBox.innerHTML = `<span class="cap">和了牌</span>` + tileHTML(r.winTile, 88);
+  }else{
+    tileBox.style.display = 'none';
+  }
+
+  yaku.classList.add('chips');
+  yaku.style.flexDirection = '';
+  yaku.style.gap = '';
+  yaku.style.minHeight = '132px';
+  yaku.innerHTML = '';
+
+  /* 役种排序：先按番数从高到低（观众先看到高番役），
+     宝牌类与「其他」修正固定排最后，并各给一行小计方便验算 */
+  const DORA_NAMES = ['宝牌', '里宝牌', '赤宝牌'];
+  const isDoraYaku = (y) => DORA_NAMES.indexOf(y.name) >= 0;
+  const isAdjYaku = (y) => y.name === '其他';
+  const allYaku = (r.yaku && r.yaku.length) ? r.yaku.slice() : [{ name: '—', han: 0 }];
+  const byHanDesc = (a, b) => (Number(b.han) || 0) - (Number(a.han) || 0);
+  const mainYaku = allYaku.filter(y => !isDoraYaku(y) && !isAdjYaku(y)).sort(byHanDesc);
+  const doraYaku = allYaku.filter(isDoraYaku);
+  const adjYaku = allYaku.filter(isAdjYaku);
+  const orderedYaku = mainYaku.concat(doraYaku, adjYaku);
+
+  orderedYaku.forEach((y, idx) => {
+    const li = document.createElement('li');
+    li.style.animationDelay = (0.08 + idx * 0.06) + 's';
+    li.innerHTML = `<span class="yk">${esc(y.name)}</span><span class="yh">${y.han ? esc(y.han + '番') : ''}</span>`;
+    yaku.appendChild(li);
+  });
+
+  /* 小计：役 / 宝牌 / 修正分开列，让观众能自己加得出来 */
+  const sumEl = $('rYakuSum');
+  sumEl.style.display = '';
+  if(r.yakuman){
+    const mult = Number(r.yakumanMultiplier) || 1;
+    sumEl.innerHTML = '<b>役满</b>' + (mult > 1 ? ' ×' + mult : '');
+  }else if(mainYaku.length && mainYaku[0].name !== '—'){
+    const sumOf = (arr) => arr.reduce((n, y) => n + (Number(y.han) || 0), 0);
+    const parts = [];
+    const mSum = sumOf(mainYaku);
+    if(mSum) parts.push('役 <b>' + mSum + '</b> 番');
+    const dSum = sumOf(doraYaku);
+    if(dSum) parts.push('宝牌 <b>' + dSum + '</b> 番');
+    const aSum = sumOf(adjYaku);
+    if(aSum) parts.push('修正 <b>' + aSum + '</b> 番');
+    sumEl.innerHTML = parts.join(' · ');
+  }else{
+    sumEl.innerHTML = '';
+  }
+
+  $('rBody').querySelector('.r-score').style.display = '';
+
+  /* 场供（本场）：大字是这手的打点合计（含场供），番符右侧标 +N 场供，
+     下方每家收支拆成「基础 + 场供」 */
+  const honba = Number(r.honba) || 0;
+  const hbEach = honba * (r.isTsumo ? 100 : 300);
+  const total = Number(r.total) || 0;
+  const hbTag = honba ? ` <i class="r-honba">+${honba} 场供</i>` : '';
+
+  if(r.yakuman){
+    $('rHanfu').style.display = 'none';
+    $('rHanfu').textContent = '';
+  }else{
+    $('rHanfu').style.display = '';
+    $('rHanfu').innerHTML = `<b>${r.han}</b>番 <b>${r.fu}</b>符` + hbTag;
+  }
+  $('rLimit').classList.toggle('is-yakuman', !!r.yakuman);
+  $('rLimit').style.display = r.limit ? 'inline-block' : 'none';
+  $('rLimit').innerHTML = esc(r.limit || '') + (r.yakuman ? hbTag : '');
+
+  const pts = $('rPoints');
+  if(document.body.classList.contains('noanim')){
+    pts.textContent = total.toLocaleString('en-US');
+  }else if(stampChanged){
+    const st = performance.now();
+    const tick = (t) => {
+      const k = Math.min(1, (t - st) / 560);
+      pts.textContent = Math.round(total * (1 - Math.pow(1 - k, 3))).toLocaleString('en-US');
+      if(k < 1){
+        pointsRaf = requestAnimationFrame(tick);
+      }else{
+        pointsRaf = 0;
+        pts.textContent = total.toLocaleString('en-US');
+      }
+    };
+    pointsRaf = requestAnimationFrame(tick);
+  }else{
+    /* 重新渲染（重连、改分等）时保持同一个数，不再跳成别的值 */
+    pts.textContent = total.toLocaleString('en-US');
+  }
+
+  /* 逐家支付：按东南西北固定顺序列出，荣和标「放铳」。
+     金额已含场供，三行相加正好等于上面的大字合计 */
+  const pay = $('rPay');
+  const fmtAmt = (x) => Math.abs(Number(x) || 0).toLocaleString('en-US');
+  const payRows = [];
+  for(let i = 0; i < s.players.length; i++){
+    if(i === r.winner) continue;
+    const entry = (r.payments || []).find(x => x.from === i);
+    if(!entry || !entry.amount) continue;
+    const tag = r.isTsumo ? '' : '<span class="tag">放铳</span>';
+    payRows.push(
+      '<div class="row"><span class="seat">' + esc(seatWindOf(i, dIdx)) + '</span>' +
+      '<span class="nm">' + esc(s.players[i].name) + '</span>' + tag +
+      '<span class="amt">−' + fmtAmt(entry.amount) + '</span></div>'
+    );
+  }
+  pay.innerHTML = payRows.join('');
+
+  box.classList.add('show');
+  startCd(s);
+}
+
+const es = new EventSource('/events');
+es.onmessage = (e) => {
+  try{ render(JSON.parse(e.data)); }
+  catch(err){ console.error(err); }
+};
+
+window.addEventListener('keydown', (e) => {
+  if(e.code === 'Space') $('result').classList.remove('show');
+});
+
+const qs = new URLSearchParams(location.search);
+if(qs.get('static') === '1') document.body.classList.add('noanim');
+if(qs.get('demo') === '1') document.body.classList.add('demo');
+
+const stageEl = document.querySelector('.stage');
+function fitStage(){
+  const s = Math.min(window.innerWidth / 1920, window.innerHeight / 1080) || 1;
+  stageEl.style.setProperty('--scale', String(s));
+}
+fitStage();
+window.addEventListener('resize', fitStage);
+</script>
+</body>
+</html>

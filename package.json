@@ -1,0 +1,32 @@
+{
+  "name": "mahjong-live-overlay",
+  "version": "1.0.0",
+  "private": true,
+  "description": "日麻直播记谱控制台与 OBS 图文层（零依赖）",
+  "license": "MIT",
+  "author": "susongyue",
+  "keywords": [
+    "mahjong",
+    "riichi",
+    "obs",
+    "overlay",
+    "stream",
+    "立直麻将"
+  ],
+  "main": "server.js",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/susongyue/mahjong-live-overlay.git"
+  },
+  "bugs": {
+    "url": "https://github.com/susongyue/mahjong-live-overlay/issues"
+  },
+  "homepage": "https://github.com/susongyue/mahjong-live-overlay#readme",
+  "scripts": {
+    "start": "node server.js",
+    "test": "node --test test/security-smoke.test.js"
+  },
+  "engines": {
+    "node": ">=18"
+  }
+}

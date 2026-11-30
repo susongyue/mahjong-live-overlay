@@ -1,0 +1,2933 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<script>
+  /* 主题先于首帧应用：刷新时不闪白/闪黑 */
+  try{
+    var t = localStorage.getItem('zhibo-theme');
+    if(t === 'light' || t === 'dark') document.documentElement.dataset.theme = t;
+  }catch(e){}
+</script>
+<link rel="icon" href="/assets/favicon.svg" type="image/svg+xml">
+<title>日麻直播 · 记谱控制台</title>
+<style>
+  :root{
+    --bg:#101318; --panel:#181c23; --panel2:#1e232b; --line:#2b323c;
+    --ink:#e8ecf2; --muted:#8b95a5; --gold:#E8C15A; --green:#4CAF7D; --red:#E05C4B;
+    /* 动效令牌：统一曲线与时长，便于全局调速 */
+    --ease:cubic-bezier(.4,.14,.3,1);
+    --ease-out:cubic-bezier(.22,1,.36,1);
+    --t-fast:.11s;
+    --t-base:.17s;
+    --t-slow:.26s;
+    --ring:rgba(232,193,90,.55);
+    /* 滚动条：与页面背景同色系，仅比底色略亮以便辨识 */
+    --sb-thumb:#262d37;
+    --sb-thumb-hover:#39424f;
+  }
+  *{margin:0;padding:0;box-sizing:border-box;}
+
+  /* ---------- 滚动条：WebKit / Blink ---------- */
+  ::-webkit-scrollbar{width:11px;height:11px;}
+  ::-webkit-scrollbar-track{background:transparent;}
+  ::-webkit-scrollbar-thumb{
+    background:var(--sb-thumb);border-radius:8px;
+    border:2px solid transparent;background-clip:padding-box;
+    transition:background-color var(--t-base) var(--ease);
+  }
+  ::-webkit-scrollbar-thumb:hover{background:var(--sb-thumb-hover);background-clip:padding-box;}
+  ::-webkit-scrollbar-thumb:active{background:#4a5462;background-clip:padding-box;}
+  ::-webkit-scrollbar-corner{background:transparent;}
+  /* ---------- 滚动条：Firefox / 新版标准 ---------- */
+  *{scrollbar-width:thin;scrollbar-color:var(--sb-thumb) transparent;}
+  html,body{height:100%;}
+  body{
+    background:var(--bg);color:var(--ink);
+    font-family:"Microsoft YaHei","PingFang SC","Noto Sans JP",-apple-system,sans-serif;
+    font-size:15px;
+    display:flex;flex-direction:column;overflow:hidden;
+  }
+  header{
+    display:flex;align-items:center;gap:16px;padding:14px 22px;border-bottom:1px solid var(--line);
+    background:#0c0f13;position:sticky;top:0;z-index:10;
+  }
+  .brand{font-size:16px;font-weight:600;letter-spacing:.5px;}
+  .brand span{color:var(--gold);}
+  .status{margin-left:auto;font-size:12px;color:var(--muted);display:flex;align-items:center;gap:7px;}
+  .dot{width:8px;height:8px;border-radius:50%;background:var(--green);box-shadow:0 0 8px rgba(76,175,125,.7);}
+  .dot.off{background:var(--red);box-shadow:none;}
+  header button{
+    background:#232932;color:var(--ink);border:1px solid var(--line);border-radius:7px;
+    padding:7px 14px;font-size:13px;cursor:pointer;font-family:inherit;
+  }
+  header button:hover{background:#2c3440;}
+  header button.danger:hover{background:#4a2020;border-color:#7a3030;color:#ffb4ab;}
+  /* 结算自动清屏：时长可调，倒计时直接标在「清屏」按钮里 */
+  header .autoclear{
+    display:flex;align-items:center;gap:6px;font-size:11.5px;color:var(--muted);
+    letter-spacing:.5px;white-space:nowrap;
+  }
+  header .autoclear select{
+    height:29px;padding:0 6px;border-radius:7px;background:#232932;border:1px solid var(--line);
+    color:var(--ink);font-family:inherit;font-size:12.5px;cursor:pointer;
+  }
+  header .autoclear select:hover{background:#2c3440;}
+  #btnClear .cd{
+    font-style:normal;display:inline-block;margin-left:5px;text-align:right;min-width:19px;
+    color:var(--gold);font-size:11.5px;font-variant-numeric:tabular-nums;
+  }
+  #btnClear .cd:empty{margin-left:0;min-width:0;}
+
+  .tabs{display:none;gap:4px;}
+  .tabs button{
+    background:transparent;border:1px solid transparent;color:var(--muted);border-radius:7px;
+    padding:6px 14px;font-size:13px;font-family:inherit;cursor:pointer;
+  }
+  .tabs button.on{background:#232932;border-color:var(--line);color:var(--ink);}
+  button,.tsel,.whos button{touch-action:manipulation;}
+
+  main{
+    display:grid;grid-template-columns:minmax(300px,330px) minmax(470px,1fr) minmax(520px,1.24fr);
+    gap:14px;padding:12px 14px;align-items:stretch;
+    flex:1;min-height:0;overflow:hidden;
+    width:100%;
+  }
+  .col > *{flex:0 0 auto;}
+  /* 中列表头与分段更紧凑，把纵向空间让给牌面网格 */
+  .col-board .card h3{margin-bottom:10px;}
+  .col-board .row{margin-bottom:8px;}
+  .col-board .tile-head{margin-bottom:10px;}
+  .col{
+    display:flex;flex-direction:column;gap:12px;
+    min-height:0;overflow:hidden;
+  }
+  /* 选手卡片带听牌行后会变高，内容超出时整列滚动（不裁剪卡片） */
+  /* 卡片 + 上方听牌行的总高度：4 张卡 + 1 条听牌行正好落在 914 的列高内 */
+  .col-players{overflow-y:auto;overflow-x:hidden;padding-right:2px;gap:10px;}
+  .card{
+    background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:16px;
+  }
+  .card h3{
+    font-size:12.5px;font-weight:600;color:var(--muted);letter-spacing:1.6px;
+    text-transform:uppercase;margin-bottom:14px;
+    display:flex;align-items:center;gap:6px;
+  }
+  .preset-bar{margin-left:auto;display:flex;align-items:center;gap:4px;}
+  .preset-bar select{
+    height:23px;max-width:112px;font-size:11px;letter-spacing:0;text-transform:none;
+    padding:0 5px;border-radius:5px;background:var(--panel2);border:1px solid var(--line);
+    color:var(--ink);font-family:inherit;
+  }
+  .preset-bar .mini{padding:3px 7px;font-size:11px;letter-spacing:0;text-transform:none;}
+
+  /* ---------- 选手 ---------- */
+  .pcard{
+    background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:12px 14px 13px;
+    position:relative;overflow:hidden;
+  }
+  .pcard.is-dealer{border-color:rgba(232,193,90,.65);}
+  .pcard .bar{
+    position:absolute;left:0;top:0;bottom:0;width:13px;
+    background:none;box-shadow:inset 5px 0 0 var(--c);
+    border:none;padding:0;cursor:pointer;border-radius:12px 0 0 12px;
+  }
+  .pcard .bar:hover{box-shadow:inset 9px 0 0 var(--c);}
+
+  /* 队色预设色板（挂 body，避免被卡片 overflow 裁切） */
+  /* 操作反馈气泡（出现在被点按钮上方） */
+  .tip-pop{
+    position:fixed;z-index:95;padding:7px 14px;border-radius:8px;
+    background:#276749;color:#fff;font-size:12px;line-height:1.35;
+    max-width:340px;white-space:normal;text-align:center;
+    box-shadow:0 10px 26px rgba(0,0,0,.55);pointer-events:none;
+    animation:tipIn .16s ease;
+  }
+  .tip-pop[hidden]{display:none;}
+  .tip-pop.out{animation:tipOut .16s var(--ease) forwards;}
+  @keyframes tipOut{from{opacity:1;transform:none;}to{opacity:0;transform:translateY(-4px);}}
+  .tip-pop.warn{background:#8a4a1f;}
+  .tip-pop.err{background:#8d2f2a;}
+  @keyframes tipIn{from{opacity:0;transform:translateY(5px);}to{opacity:1;transform:none;}}
+
+  .swatch-pop{
+    position:fixed;z-index:80;display:grid;grid-template-columns:repeat(6,24px);gap:6px;
+    padding:10px;background:#12161d;border:1px solid var(--line);border-radius:10px;
+    box-shadow:0 16px 40px rgba(0,0,0,.65);
+  }
+  .swatch-pop[hidden]{display:none;}
+  .swatch-pop button{
+    width:24px;height:24px;border-radius:6px;border:1px solid rgba(255,255,255,.16);
+    padding:0;cursor:pointer;background:var(--sw);transition:transform .1s;
+  }
+  .swatch-pop button:hover{transform:scale(1.14);}
+  .swatch-pop button.on{box-shadow:0 0 0 2px #fff inset;}
+  .swatch-pop .sw-custom{
+    grid-column:1 / -1;width:auto;height:24px;font-size:11px;color:var(--ink);
+    background:#242b35;font-family:inherit;
+  }
+  .ava-btn{
+    width:36px;height:36px;border-radius:8px;border:none;padding:0;flex:0 0 auto;
+    background:var(--c,#333);position:relative;overflow:hidden;cursor:pointer;
+    display:flex;align-items:center;justify-content:center;
+    font-size:16px;font-weight:700;color:#fff;font-family:inherit;
+  }
+  .ava-btn img{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;display:none;}
+  .ava-btn.has-img img{display:block;}
+  .ava-btn.has-img .ini{display:none;}
+  .ava-btn:hover{outline:2px solid var(--gold);outline-offset:1px;}
+
+  .tile-head{display:flex;align-items:center;gap:14px;margin-bottom:12px;}
+  .tile-head h3{margin-bottom:0;flex:0 0 auto;}
+  .tile-head .seg{flex:0 0 auto;}
+  .tile-head .dora-strip{margin-left:auto;}
+  .dora-strip{display:flex;align-items:center;gap:7px;min-height:46px;flex-wrap:wrap;}
+  .dora-strip .dslot{
+    width:29px;height:46px;border-radius:5px;border:1px dashed #3a4250;
+    display:flex;align-items:center;justify-content:center;color:#48525f;font-size:15px;
+  }
+  .dora-strip .dfill{position:relative;width:29px;height:46px;}
+  .dora-strip .dfill img{width:100%;height:100%;object-fit:contain;display:block;}
+  .dora-strip .dfill button{
+    position:absolute;right:-6px;top:-6px;width:17px;height:17px;border-radius:50%;
+    background:#B3261E;color:#fff;border:1px solid #2a0f0d;font-size:11px;line-height:14px;
+    padding:0;cursor:pointer;font-family:inherit;
+  }
+  .dora-strip .dclear{margin-left:6px;font-size:12px;padding:4px 8px;}
+
+  .prow{display:flex;align-items:center;gap:8px;}
+  .pcard input{
+    background:transparent;border:none;color:var(--ink);font-family:inherit;width:100%;
+    border-bottom:1px solid transparent;padding-bottom:1px;transition:border-color .15s;
+  }
+  .pcard input:hover{border-bottom-color:#3a4250;}
+  .pcard input:focus{outline:none;border-bottom-color:var(--gold);}
+  .in-name{font-size:18px;font-weight:600;}
+  .pcard .pid{
+    flex:0 0 auto;font-size:9px;letter-spacing:.3px;color:#6b7686;
+    font-family:"Bahnschrift","Consolas",monospace;
+    background:rgba(255,255,255,.05);border-radius:3px;padding:1px 4px;
+  }
+  .in-team{font-size:12.5px;color:var(--muted);margin-top:3px;}
+  .in-team:focus{color:var(--ink);}
+  .seat{
+    font-size:12px;color:var(--muted);border:1px solid var(--line);border-radius:5px;
+    padding:2px 7px;flex:0 0 auto;
+  }
+  .pscore{
+    display:flex;align-items:center;gap:6px;margin:6px 0 5px;
+  }
+  .pscore .val{
+    font-size:28px;font-weight:700;font-variant-numeric:tabular-nums;letter-spacing:-.5px;
+    font-family:"Bahnschrift","Consolas",sans-serif;
+  }
+  .pscore .val.neg{color:#ff8a7a;}
+  .pbtns{display:grid;grid-template-columns:repeat(4,1fr);gap:5px;}
+  .pbtns button, .pfoot button, .mini{
+    background:var(--panel2);border:1px solid var(--line);color:var(--ink);border-radius:6px;
+    padding:6px 13px;font-size:12px;line-height:1.35;cursor:pointer;font-family:inherit;transition:.12s;
+  }
+  .pbtns button{padding:5px 3px;}
+  .pfoot button{padding:6px 8px;}
+  .m-acts .mini{padding:6px 11px;}
+  .pbtns button:hover,.pfoot button:hover,.mini:hover{background:#2b333f;}
+  .pfoot{display:flex;gap:6px;margin-top:4px;}
+  .pfoot button{flex:1;padding:5px 0;}
+  /* 听牌按钮：比立直/亲家更醒目，保存后显示张数 */
+  .pfoot .wait-btn{
+    background:rgba(232,193,90,.14);border-color:rgba(232,193,90,.5);color:var(--gold);font-weight:600;
+  }
+  .pfoot .wait-btn:hover{background:rgba(232,193,90,.24);border-color:rgba(232,193,90,.8);}
+  .pfoot .wait-btn.has{background:rgba(232,193,90,.9);border-color:var(--gold);color:#191200;}
+
+  /* 卡片上方的听牌行：一行放不下时保留能完整放下的张数，其余折成「+N」 */
+  .pwrap{display:flex;flex-direction:column;min-width:0;}
+  .pwait-row{
+    display:flex;align-items:center;gap:2px;
+    height:36px;margin-bottom:4px;padding:0 8px;
+    background:rgba(255,255,255,.035);border:1px solid var(--line);border-radius:9px;
+    min-width:0;overflow:hidden;
+    /* 只过渡透明度：出现时空间先瞬时占好再淡入，消失时先淡出再收起，
+       既不从下方切入，也不会闪一下 */
+    opacity:1;
+    transition:opacity .18s var(--ease);
+  }
+  .pwait-row.gone{opacity:0;}
+  .pwait-row[hidden]{display:none;}
+  /* 「听牌」竖排：听在上、牌在下，省出横向空间给牌，也更像行首标签 */
+  .pwait-row .wlabel{
+    flex:0 0 auto;font-size:10px;line-height:1;letter-spacing:1px;color:var(--gold);
+    writing-mode:vertical-rl;text-orientation:upright;
+  }
+  /* 牌面单独一层：换张时只淡出淡入这一层，框体与竖排文字保持稳定 */
+  .pwait-row .wtiles{
+    display:flex;align-items:center;gap:2px;min-width:0;flex:0 0 auto;
+    transition:opacity .16s var(--ease);
+  }
+  .pwait-row .wtiles.gone{opacity:0;}
+  /* 不要给牌面加白底/圆角裁切：素材本身四角是透明的，白底会在圆角处露出白边 */
+  .pwait-row img{width:20px;height:auto;display:block;flex:0 0 auto;}
+  .pwait-row img[hidden]{display:none;}
+  .pwait-row .wmore{
+    flex:0 0 auto;height:20px;line-height:18px;padding:0 6px;border-radius:5px;
+    background:rgba(232,193,90,.18);border:1px solid rgba(232,193,90,.55);color:var(--gold);
+    font-size:11px;font-weight:600;white-space:nowrap;
+  }
+  .pwait-row .wmore[hidden]{display:none;}
+  .pfoot button.on{background:rgba(224,92,75,.18);border-color:#7a3030;color:#ff9c8f;}
+  .pfoot button.on.dealer-btn{background:rgba(232,193,90,.16);border-color:rgba(232,193,90,.5);color:var(--gold);}
+
+  /* ---------- 局面 ---------- */
+  .row{display:flex;align-items:center;gap:10px;margin-bottom:12px;}
+  .row label{font-size:12px;color:var(--muted);width:44px;flex:0 0 auto;}
+  .seg{display:inline-flex;width:fit-content;border:1px solid var(--line);border-radius:8px;overflow:hidden;}
+  .seg.yaku-tab{margin-left:auto;}
+  .seg.yaku-tab button{padding:5px 13px;font-size:12px;}
+  .seg.yaku-tab button.on{background:var(--gold);color:#191200;font-weight:600;}
+  .seg button{
+    background:var(--panel2);border:none;color:var(--muted);padding:7px 16px;font-size:13px;
+    cursor:pointer;font-family:inherit;
+  }
+  .seg button.on{background:var(--gold);color:#191200;font-weight:600;}
+  .num{
+    display:flex;align-items:center;border:1px solid var(--line);border-radius:8px;overflow:hidden;
+  }
+  .num button{background:var(--panel2);border:none;color:var(--ink);width:32px;height:32px;cursor:pointer;font-size:16px;font-family:inherit;}
+  .num button:hover{background:#2b333f;}
+  .num .v{width:56px;text-align:center;font-size:16px;font-weight:600;font-variant-numeric:tabular-nums;}
+
+  .tilegrid{display:grid;grid-template-columns:repeat(10,1fr);gap:5px;width:100%;max-width:602px;}
+  .tsel{
+    position:relative;
+    aspect-ratio:80/129;border:none;background:transparent;padding:0;
+    cursor:pointer;transition:.12s;border-radius:5px;
+  }
+  /* 张数上限：该牌种的指示牌 + 和了牌已占满 4 张，不可再点 */
+  .tsel.spent{cursor:not-allowed;}
+  .tsel.spent img{opacity:.2;filter:grayscale(.9);}
+  .tsel.spent:hover{transform:none;}
+  .tsel.spent:hover img{filter:grayscale(.9);}
+  .tsel .cnt{
+    position:absolute;top:2px;right:2px;min-width:15px;height:15px;padding:0 3px;
+    border-radius:8px;background:rgba(8,10,14,.78);color:#c9d2df;
+    font-size:10px;line-height:15px;text-align:center;font-style:normal;font-weight:600;
+    pointer-events:none;font-variant-numeric:tabular-nums;
+  }
+  .tsel .cnt:empty{display:none;}
+  .tsel .cnt.warn{background:#8a6a1f;color:#fff;}
+  .tsel .cnt.full{background:var(--red);color:#fff;}
+  .tsel img{width:100%;height:100%;display:block;filter:drop-shadow(0 2px 4px rgba(0,0,0,.55));}
+  .tsel:hover{transform:translateY(-2px);}
+  .tsel.on{outline:2px solid var(--gold);outline-offset:2px;}
+  .dora-now{display:flex;align-items:center;gap:10px;margin-bottom:10px;font-size:12px;color:var(--muted);}
+  .rule-i{
+    display:inline-flex;align-items:center;justify-content:center;
+    width:15px;height:15px;margin-left:7px;border-radius:50%;
+    border:1px solid #454f5d;color:#7c8697;font-size:10px;font-weight:700;
+    vertical-align:2px;cursor:help;transition:.12s;
+  }
+  .rule-i:hover,.rule-i:focus-visible{border-color:var(--gold);color:var(--gold);outline:none;}
+
+  /* ---------- 和了 ---------- */
+  .whos{display:grid;grid-template-columns:repeat(4,1fr);gap:5px;margin-bottom:7px;}
+  .whos button{
+    background:var(--panel2);border:1px solid var(--line);color:var(--ink);border-radius:7px;
+    padding:6px 0;font-size:12px;line-height:1.28;cursor:pointer;font-family:inherit;
+  }
+  .whos button.on{background:rgba(232,193,90,.16);border-color:var(--gold);color:var(--gold);font-weight:600;}
+  .whos button small{display:block;font-size:10px;color:var(--muted);margin-top:2px;}
+
+  /* 役种按番数分组：每组一行，组内自动换行；组与组之间纵向排列 */
+  .chips{display:flex;flex-direction:column;gap:8px;margin-bottom:12px;}
+  .yaku-group{display:flex;align-items:flex-start;gap:9px;min-width:0;}
+  .yaku-han{
+    flex:0 0 auto;min-width:31px;padding-top:7px;text-align:right;
+    font-size:11px;font-weight:600;line-height:1.2;letter-spacing:.4px;
+    color:#8d7a4c;font-variant-numeric:tabular-nums;
+  }
+  .yaku-items{display:flex;flex-wrap:wrap;gap:8px;flex:1 1 auto;min-width:0;}
+  .chips button{
+    background:var(--panel2);border:1px solid var(--line);color:#c6cdd8;border-radius:12px;
+    padding:7px 13px;font-size:12.5px;line-height:1.35;cursor:pointer;font-family:inherit;transition:.12s;
+  }
+  /* 役满役种名偏长，略收紧但保持可读 */
+  #yakuChips.yakuman-mode button{padding:8px 14px;font-size:13px;letter-spacing:0;}
+
+  /* 右列空间较宽，放大字号与控件，缓解拥挤 */
+  .col-win .chips button{font-size:13.5px;padding:8px 16px;}
+  .col-win .yaku-rule{font-size:11.5px;line-height:1.65;}
+  .col-win .whos button{font-size:13px;padding:10px 0;}
+  .col-win .row label{font-size:12.5px;}
+  .col-win .seg button{font-size:13px;padding:7px 17px;}
+  .col-win .steppers .step{font-size:12.5px;}
+  .col-win .preview .hanfu{font-size:14px;}
+  .col-win .preview .total{font-size:clamp(68px,9vh,112px);}
+  .col-win .preview .pay{font-size:13.5px;}
+  .col-win .winhint{font-size:13px;}
+  .col-win .winhint b{font-size:14px;}
+  .chips button:hover{border-color:#4a5464;}
+  .chips button.on{background:rgba(232,193,90,.15);border-color:rgba(232,193,90,.6);color:var(--gold);}
+  /* 食下（副露减番）：用冷色与正常的金色区分 */
+  .chips button.open{background:rgba(111,168,220,.16);border-color:rgba(111,168,220,.62);color:#8FC4EA;}
+  .chips button.open:hover:not(:disabled){background:rgba(111,168,220,.24);}
+  .chips button.locked{cursor:not-allowed;}
+  .chips button.locked::after{content:"·";margin-left:5px;color:var(--gold);opacity:.8;}
+  .chips button.deny{animation:shake .28s;}
+  .chips button.off{
+    opacity:.46;border-style:dashed;color:#8b95a5;cursor:not-allowed;
+    background:rgba(255,255,255,.02);
+  }
+  .chips button.off:hover{border-color:var(--line);color:#7b8494;}
+  .chips button.off .g{opacity:.3;}
+  .seg button.off{opacity:.30;cursor:not-allowed;}
+  .seg button.deny{animation:shake .28s;}
+  .fu-row{
+    flex:1 1 auto;min-width:0;
+    display:grid;grid-template-columns:repeat(11, minmax(0,1fr));gap:6px;
+  }
+  .fu-btn{
+    height:31px;padding:0 2px;background:var(--panel2);border:1px solid var(--line);
+    color:#c6cdd8;border-radius:12px;font-family:inherit;font-size:12px;line-height:1;
+    font-variant-numeric:tabular-nums;cursor:pointer;white-space:nowrap;overflow:hidden;
+    transition:background-color var(--t-base) var(--ease), border-color var(--t-base) var(--ease),
+      color var(--t-base) var(--ease), transform var(--t-fast) var(--ease);
+  }
+  .fu-btn i{font-style:normal;font-size:9.5px;opacity:.66;margin-left:1px;}
+  .fu-btn:hover:not(:disabled){background:#2b333f;color:var(--ink);}
+  .fu-btn:active:not(:disabled){transform:scale(.96);}
+  .fu-btn.on{background:rgba(232,193,90,.18);border-color:var(--gold);color:var(--gold);font-weight:600;}
+  .fu-btn.on i{opacity:.85;}
+  .fu-btn.off{opacity:.4;cursor:not-allowed;}
+  /* 竖线分隔：与符数按钮同高，视觉上把「门清」开关独立出来 */
+  .vsep{flex:0 0 auto;width:1px;height:22px;background:rgba(255,255,255,.17);}
+  .closed-toggle{
+    flex:0 0 auto;height:31px;min-width:62px;padding:0 11px;
+    border:1px solid var(--line);border-radius:12px;background:var(--panel2);
+    color:#c6cdd8;font-family:inherit;font-size:12.5px;line-height:1;cursor:pointer;
+    white-space:nowrap;
+    transition:background-color var(--t-base) var(--ease), border-color var(--t-base) var(--ease),
+      color var(--t-base) var(--ease), transform var(--t-fast) var(--ease);
+  }
+  .closed-toggle:hover{background:#2b333f;color:var(--ink);}
+  .closed-toggle:active{transform:scale(.96);}
+  .closed-toggle.on{background:rgba(232,193,90,.16);border-color:rgba(232,193,90,.6);color:var(--gold);font-weight:600;}
+  .closed-toggle.openhand{background:rgba(111,168,220,.16);border-color:rgba(111,168,220,.62);color:#8FC4EA;font-weight:600;}
+  /* 列宽收窄时去掉「符」后缀、并收紧「门清」开关，保证 100/110 不被裁切（行首标签已注明单位） */
+  @media (max-width:1500px){
+    .fu-btn i{display:none;}
+    .closed-toggle{min-width:54px;padding:0 8px;font-size:11.5px;}
+  }
+  @keyframes shake{0%,100%{transform:translateX(0);}25%{transform:translateX(-3px);}75%{transform:translateX(3px);}}
+  .chips .g{opacity:.55;font-size:11px;margin-left:3px;}
+  .yaku-rule{font-size:11px;color:#5f6a7a;line-height:1.6;margin:-2px 0 0;}
+
+  .steppers{display:flex;gap:6px;margin-bottom:10px;flex-wrap:wrap;}
+  .step{display:flex;align-items:center;gap:6px;background:var(--panel2);border:1px solid var(--line);border-radius:8px;padding:4px 6px;}
+  .step span{font-size:12px;color:var(--muted);}
+  .step button{background:#2b333f;border:none;color:var(--ink);width:22px;height:22px;border-radius:4px;cursor:pointer;font-family:inherit;}
+  .step b{font-size:14px;min-width:14px;text-align:center;font-variant-numeric:tabular-nums;}
+
+  .winhint{
+    display:flex;align-items:center;gap:8px;font-size:12px;color:var(--muted);
+    margin-bottom:8px;
+  }
+  .winhint b{color:var(--ink);font-size:13px;font-weight:600;}
+  .win-card{min-height:0;display:flex;flex-direction:column;}
+  .win-card > h3{flex:0 0 auto;}
+  /* 底部停靠区：宝牌 / 符数 / 点数预览始终贴卡片底边，不随役种行数移动 */
+  .win-dock{
+    flex:0 0 auto;margin-top:12px;padding-top:14px;
+    border-top:1px solid rgba(255,255,255,.07);
+  }
+  .col-win > .card.logo-card{flex:0 0 auto;}
+  .preview{
+    background:linear-gradient(180deg,#1b2028,#161a20);border:1px solid var(--line);border-radius:10px;
+    padding:14px 18px 16px;margin-bottom:12px;
+    flex:1;min-height:150px;display:flex;flex-direction:column;
+  }
+  .pv-label{
+    font-size:11px;letter-spacing:2.5px;color:#5f6a7a;font-weight:600;margin-bottom:10px;
+  }
+  .pv-main{flex:1;display:flex;flex-direction:column;justify-content:center;}
+  .preview .top{display:flex;align-items:center;gap:12px;}
+  .preview .hanfu{font-size:13px;color:var(--muted);}
+  .preview .total{
+    margin-left:auto;font-size:clamp(68px,8vh,104px);line-height:1;font-weight:700;letter-spacing:-1px;
+    font-family:"Bahnschrift","Consolas",sans-serif;font-variant-numeric:tabular-nums;
+  }
+  .preview .total.dim{font-size:44px;color:#5a6474;}
+  .preview .limit{font-size:12px;color:var(--gold);letter-spacing:2px;font-weight:600;}
+  .preview .pay{margin-top:10px;font-size:13px;color:var(--muted);line-height:1.7;}
+  .pv-hint{font-size:12px;color:#5f6a7a;margin-top:8px;}
+  .preview .pay b{color:var(--ink);font-variant-numeric:tabular-nums;}
+  /* 场供单独标注：番符右侧的「+N 场供」与收支行里的「+N」都走这个样式 */
+  .pv-hb,.preview .pay .hb{
+    font-style:normal;font-size:11px;color:var(--gold);letter-spacing:0;
+    margin-left:3px;font-variant-numeric:tabular-nums;
+  }
+  .publish{
+    width:100%;padding:13px 0;border-radius:9px;border:none;cursor:pointer;font-family:inherit;
+    background:var(--gold);color:#191200;font-size:15px;font-weight:700;letter-spacing:2px;
+  }
+  .publish:hover{filter:brightness(1.08);}
+  .publish:disabled{opacity:.4;cursor:not-allowed;}
+  .hint{font-size:11px;color:#6d7788;line-height:1.7;margin-top:10px;}
+  .kbd{background:#2b333f;border-radius:3px;padding:1px 5px;font-size:10px;color:#aab4c4;}
+
+  /* ---------- 桌面：役种图鉴定高 + 底部停靠区 ---------- */
+  /* 图鉴区高度由脚本按「常规 / 役满」两者中较高者预留，切页签、加减役种都不推动下方区域；
+     空间不足时图鉴区自身收缩并滚动，停靠区（宝牌 / 符数 / 点数）永远完整可见。 */
+  @media (min-width:1101px) and (min-height:641px){
+    .win-top{flex:0 0 auto;display:flex;flex-direction:column;min-height:0;}
+    .win-top .chips{flex:0 0 auto;height:var(--yaku-h,180px);min-height:0;overflow-y:auto;overflow-x:hidden;}
+    /* 图鉴内容超出时底部渐隐，暗示还有未显示的役种 */
+    .win-top .chips.scrollable{
+      -webkit-mask-image:linear-gradient(180deg,#000 calc(100% - 26px),transparent 100%);
+      mask-image:linear-gradient(180deg,#000 calc(100% - 26px),transparent 100%);
+    }
+    /* 允许停靠区让位：空间不足时先压点数区（到 min-height 为止），
+       仍不够才在脚本里压缩图鉴高度，避免图鉴被裁 */
+    .win-dock{flex:1 1 auto;display:flex;flex-direction:column;min-height:0;}
+    .win-dock .preview{flex:1 1 auto;min-height:196px;}
+  }
+  /* 列宽变窄时按钮略收（仍大于原尺寸），减少行数以免图鉴区滚动 */
+  @media (max-width:1700px) and (min-width:1101px){
+    .chips{gap:7px;}
+    .col-win .chips button{font-size:13px;padding:7px 13px;}
+    #yakuChips.yakuman-mode button{font-size:12.5px;padding:7px 12px;}
+  }
+  @media (max-width:1520px) and (min-width:1101px){
+    .chips{gap:5px;}
+    .yaku-items{gap:5px;}
+    .col-win .chips button{font-size:12.5px;padding:5px 11px;}
+    #yakuChips.yakuman-mode button{font-size:12.5px;padding:5px 11px;}
+  }
+  /* 纵向吃紧时压缩停靠区，把高度让给图鉴 */
+  @media (max-height:1000px) and (min-width:1101px){
+    /* 收紧内边距与点数行高，让 150px 的预览仍能完整放下读数与各家收支 */
+    .win-dock .preview{min-height:150px;padding:11px 16px 11px;}
+    .col-win .preview .total{font-size:clamp(60px, 8.4vh, 104px);}
+    .preview .pay{margin-top:8px;}
+    /* 说明文字收成一行，省出一行高度，避免图鉴区被迫收缩 */
+    .win-card .hint{font-size:10.5px;line-height:1.6;}
+    .win-card .hint br{display:none;}
+  }
+  @media (max-height:800px) and (min-width:1101px){
+    .win-card .hint{display:none;}
+    .win-dock .preview{min-height:146px;}
+    .win-dock{margin-top:10px;padding-top:10px;}
+  }
+
+  /* ---------- 紧凑模式：手机横屏 / 小窗口 ---------- */
+  @media (max-width:1100px), (max-height:640px){
+    header{padding:0 10px;height:50px;gap:8px;flex-wrap:nowrap;}
+    .brand{display:none;}
+    .status{display:none;}
+    header .autoclear span{display:none;}
+    .tabs{display:flex;margin-right:auto;}
+    .tabs button{padding:7px 16px;font-size:14px;}
+    header button{padding:7px 11px;font-size:12px;}
+    main{
+      display:block;max-width:none;margin:0;
+      padding:10px 10px 16px;overflow-y:auto;overflow-x:hidden;
+      -webkit-overflow-scrolling:touch;
+    }
+    .col{display:none;overflow:visible;padding-right:0;}
+    body[data-tab="players"] .col-players{display:flex;flex-direction:row;flex-wrap:wrap;gap:10px;}
+    body[data-tab="board"] .col-board{display:flex;gap:10px;}
+    body[data-tab="win"] .col-win{display:flex;gap:10px;}
+    .col-players{align-content:flex-start;align-items:stretch;}
+    .col-players .pwrap{flex:1 1 380px;min-width:0;}
+    .col-players .pcard{
+      height:auto;padding:10px 12px;
+      display:grid;grid-template-columns:minmax(0,1fr) auto;
+      grid-template-areas:"head score" "team score" "btns btns" "foot foot";
+      align-items:center;gap:3px 12px;
+    }
+    .col-players .prow{grid-area:head;}
+    .col-players .in-team{grid-area:team;}
+    .col-players .pscore{grid-area:score;margin:0;justify-content:flex-end;}
+    .col-players .pscore .val{font-size:25px;}
+    .col-players .pbtns{grid-area:btns;margin-top:5px;}
+    .col-players .pfoot{grid-area:foot;margin-top:2px;}
+    .col-players .pbtns button,.col-players .pfoot button{padding:9px 0;}
+    .card{padding:13px;}
+    .card h3{margin-bottom:10px;}
+    .win-card{flex:none;height:auto;}
+    /* 紧凑模式整页滚动，取消停靠，改为自然流，避免大区块吸底遮挡内容 */
+    .win-top{flex:0 0 auto;}
+    .win-top .chips{flex:0 0 auto;overflow:visible;}
+    .win-dock{margin-top:0;padding-top:0;border-top:0;}
+    .win-dock .preview{min-height:140px;}
+    .preview{flex:none;min-height:140px;}
+    .whos button{padding:11px 0;font-size:13px;}
+    .chips button{padding:9px 14px;font-size:13.5px;}
+    .pbtns button,.pfoot button{padding:10px 0;font-size:13px;}
+    .publish{position:fixed;left:12px;right:12px;bottom:calc(10px + env(safe-area-inset-bottom));
+      z-index:20;padding:12px 0;font-size:15px;border-radius:9px;
+      box-shadow:0 10px 30px rgba(0,0,0,.55), 0 0 0 1px rgba(0,0,0,.3);}
+    .win-card .hint{display:none;}
+    main{padding-bottom:86px;}
+    .mini{padding:12px 0;font-size:13px;}
+    .num button{width:44px;height:44px;font-size:18px;}
+    .step button{width:32px;height:32px;font-size:16px;}
+    .seg button{padding:10px 18px;font-size:14px;}
+    select{padding:10px 12px;font-size:14px;}
+    .pcard input{font-size:16px;}
+  }
+  @media (max-width:520px){
+    .col-players .pcard{flex:1 1 100%;}
+    .tabs button{padding:7px 10px;font-size:13px;}
+    header button{padding:7px 8px;}
+  }
+  select{
+    background:var(--panel2);border:1px solid var(--line);color:var(--ink);border-radius:7px;
+    padding:7px 10px;font-family:inherit;font-size:13px;cursor:pointer;
+  }
+  /* ---------- 选手库弹窗 ---------- */
+  .modal{
+    position:fixed;inset:0;z-index:60;background:rgba(5,7,11,.72);
+    -webkit-backdrop-filter:blur(3px);backdrop-filter:blur(3px);
+    display:flex;align-items:center;justify-content:center;padding:24px;
+  }
+  .modal[hidden]{display:none;}
+  .modal-box{
+    width:min(760px,100%);max-height:84vh;display:flex;flex-direction:column;
+    background:var(--panel);border:1px solid var(--line);border-radius:14px;overflow:hidden;
+    box-shadow:0 30px 80px rgba(0,0,0,.6);
+  }
+  .m-head{display:flex;align-items:center;gap:10px;padding:13px 16px;border-bottom:1px solid var(--line);}
+  .m-head .mini{padding:6px 14px;}
+  .m-head b{font-size:15px;}
+  .m-sub{font-size:11px;color:var(--muted);margin-right:auto;}
+  .m-body{padding:4px 16px 16px;overflow-y:auto;}
+  .m-sec h4{font-size:12px;color:var(--muted);margin:14px 0 8px;letter-spacing:1px;font-weight:600;}
+  .m-list{display:flex;flex-direction:column;gap:6px;}
+  .m-item{display:flex;align-items:center;gap:10px;background:var(--panel2);border:1px solid var(--line);border-radius:9px;padding:7px 9px;}
+  .m-ava{width:34px;height:34px;border-radius:7px;overflow:hidden;background:#2a313c;display:flex;align-items:center;justify-content:center;font-size:14px;color:#cfd6e0;flex:0 0 auto;}
+  .m-ava img{width:100%;height:100%;object-fit:cover;}
+  .m-info{min-width:0;flex:1;display:flex;flex-direction:column;gap:1px;}
+  .m-info b{font-size:13px;font-weight:600;line-height:1.45;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}
+  .m-info span{font-size:11px;color:var(--muted);line-height:1.35;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}
+  .m-info .mid{
+    margin-left:6px;font-size:9px;letter-spacing:.3px;color:#66707e;
+    font-family:"Bahnschrift","Consolas",monospace;
+    background:rgba(255,255,255,.05);border-radius:3px;padding:1px 4px;
+  }
+  .m-acts{display:flex;gap:4px;flex:0 0 auto;align-items:center;}
+  .seatbtn{
+    min-width:28px;height:27px;border-radius:5px;border:1px solid var(--line);
+    background:#20262f;color:var(--ink);font-size:11px;line-height:1;cursor:pointer;font-family:inherit;
+    padding:0 6px;
+  }
+  .seatbtn:hover{border-color:var(--gold);color:var(--gold);}
+  .wait-box{width:min(660px,100%);}
+  .wait-grid{display:grid;grid-template-columns:repeat(13,1fr);gap:6px;padding:14px 0 6px;}
+  .wait-tile{
+    position:relative;border:1px solid var(--line);border-radius:6px;background:var(--panel2);
+    padding:3px;cursor:pointer;transition:.12s;
+  }
+  .wait-tile img{width:100%;display:block;pointer-events:none;}
+  .wait-tile:hover{border-color:#3d475a;}
+  .wait-tile.on{border-color:var(--gold);background:rgba(232,193,90,.18);box-shadow:0 0 0 1px rgba(232,193,90,.45);}
+  .m-foot{display:flex;align-items:center;gap:8px;padding:12px 16px;border-top:1px solid var(--line);}
+  .m-foot .m-tip{
+    font-size:12px;color:var(--muted);margin-right:auto;
+    overflow:hidden;text-overflow:ellipsis;white-space:nowrap;
+  }
+  .mini.primary{background:var(--gold);border-color:var(--gold);color:#191200;font-weight:600;}
+  .mini.primary:hover{background:#f0cd70;}
+  .m-newline{display:flex;gap:8px;margin-bottom:8px;flex-wrap:wrap;}
+  .m-newline input{flex:1;min-width:160px;background:var(--panel2);border:1px solid var(--line);border-radius:7px;color:var(--ink);padding:8px 12px;font-family:inherit;font-size:13px;}
+  /* 手机横屏高度吃紧：听牌网格改成 17 列，34 张正好两行 */
+  @media (max-width:1100px), (max-height:640px){
+    .wait-grid{grid-template-columns:repeat(17,1fr);gap:4px;padding:10px 0 4px;}
+  }
+  .m-empty{font-size:12px;color:#5f6a7a;padding:6px 2px;}
+  @media (max-width:1100px), (max-height:640px){
+    .modal{padding:10px;}
+    .modal-box{width:100%;max-height:94vh;}
+    .m-head{padding:10px 12px;}
+    .m-body{padding:2px 12px 12px;}
+    .m-item{padding:6px 8px;}
+  }
+
+  /* ---------- 统一交互态：hover / active / focus-visible / disabled ---------- */
+  button, select, input, .tsel, .swatch-pop button, .pcard .bar, .m-item{
+    transition:
+      background-color var(--t-base) var(--ease),
+      border-color var(--t-base) var(--ease),
+      color var(--t-base) var(--ease),
+      box-shadow var(--t-base) var(--ease),
+      opacity var(--t-base) var(--ease),
+      transform var(--t-fast) var(--ease);
+  }
+
+  button:active:not(:disabled),
+  select:active:not(:disabled),
+  .swatch-pop button:active{transform:scale(.965);}
+  .num button:active:not(:disabled),
+  .step button:active:not(:disabled){transform:scale(.9);}
+  .tsel:active{transform:translateY(0) scale(.97);}
+  .pcard .bar:active{transform:none;}
+
+  input[type="checkbox"]{
+    cursor:pointer;transition:transform var(--t-fast) var(--ease),
+      box-shadow var(--t-base) var(--ease);
+  }
+  input[type="checkbox"]:hover{transform:scale(1.14);box-shadow:0 0 0 3px rgba(232,193,90,.13);}
+  input[type="checkbox"]:active{transform:scale(.92);}
+  input[type="checkbox"]:focus-visible{outline:2px solid var(--gold);outline-offset:2px;}
+
+  .pcard{transition:border-color var(--t-base) var(--ease), background-color var(--t-base) var(--ease);}
+  .pcard:hover{border-color:#333c48;}
+  .pcard.is-dealer:hover{border-color:rgba(232,193,90,.8);}
+
+  button:focus-visible,
+  select:focus-visible,
+  .tsel:focus-visible,
+  .seatbtn:focus-visible,
+  .swatch-pop button:focus-visible{
+    outline:2px solid var(--gold);
+    outline-offset:2px;
+  }
+
+  input:focus-visible{outline:none;}
+  .pcard input:focus-visible{border-bottom-color:var(--gold);}
+  .m-newline input:focus-visible,
+  .dlg-input:focus-visible{
+    outline:none;border-color:var(--gold);
+    box-shadow:0 0 0 3px rgba(232,193,90,.13);
+  }
+
+  button:disabled,
+  select:disabled,
+  input:disabled{
+    opacity:.4;cursor:not-allowed;transform:none !important;
+    box-shadow:none !important;
+  }
+  select:disabled{color:#6b7686;background:#191e25;}
+
+  /* 各控件缺失的 hover 补全 */
+  .num button:hover:not(:disabled),
+  .step button:hover:not(:disabled){background:#2c3541;color:#fff;}
+  .pbtns button:hover:not(:disabled){background:#2b333f;border-color:#3a4452;}
+  .pfoot button:hover:not(:disabled){background:#2b333f;}
+  .whos button:hover:not(:disabled){background:#252d37;border-color:#3d4756;}
+  .chips button:hover:not(:disabled){border-color:#46505e;background:#252c36;}
+  .chips button.on:hover:not(:disabled){background:rgba(232,193,90,.22);}
+  .chips button.off{cursor:not-allowed;}
+  .m-item:hover{background:#212831;border-color:#333c48;}
+  .tabs button:hover:not(.on){background:#1a1f27;color:var(--ink);}
+  .tsel:hover{filter:brightness(1.06);}
+  .swatch-pop button:hover{box-shadow:0 0 0 2px rgba(255,255,255,.35);}
+
+  /* ---------- 自定义对话框 ---------- */
+  .dlg-mask{
+    position:fixed;inset:0;z-index:130;background:rgba(6,8,12,.62);
+    -webkit-backdrop-filter:blur(4px);backdrop-filter:blur(4px);
+    display:flex;align-items:center;justify-content:center;padding:24px;
+    animation:maskIn var(--t-base) var(--ease) both;
+  }
+  .dlg-mask[hidden]{display:none;}
+  .dlg-mask.out{animation:maskOut .15s var(--ease) forwards;}
+  .dlg{
+    width:min(430px,100%);max-height:82vh;overflow-y:auto;
+    background:var(--panel);border:1px solid var(--line);border-radius:14px;
+    box-shadow:0 30px 76px rgba(0,0,0,.68);
+    padding:22px 22px 18px;
+    animation:dlgIn .22s var(--ease-out) both;
+  }
+  .dlg-mask.out .dlg{animation:dlgOut .15s var(--ease) forwards;}
+  .dlg-title{
+    font-size:15px;font-weight:600;letter-spacing:.3px;margin-bottom:10px;
+    display:flex;align-items:center;gap:9px;
+  }
+  .dlg-title::before{
+    content:"";width:3px;height:15px;border-radius:2px;background:var(--gold);flex:0 0 auto;
+  }
+  .dlg.danger .dlg-title::before{background:var(--red);}
+  .dlg-msg{font-size:13px;line-height:1.78;color:#c6cfdb;white-space:pre-wrap;word-break:break-word;}
+  .dlg-input{
+    width:100%;margin-top:14px;background:var(--panel2);border:1px solid var(--line);
+    border-radius:8px;color:var(--ink);padding:9px 12px;font-family:inherit;font-size:13px;
+  }
+  .dlg-acts{display:flex;justify-content:flex-end;gap:9px;margin-top:20px;}
+  .dlg-btn{
+    min-width:86px;padding:9px 18px;border-radius:8px;font-size:13px;font-family:inherit;
+    cursor:pointer;border:1px solid var(--line);background:var(--panel2);color:var(--ink);
+  }
+  .dlg-btn:hover{background:#2a323e;border-color:#3a4452;}
+  .dlg-btn:active{transform:scale(.97);}
+  .dlg-btn.primary{background:var(--gold);border-color:var(--gold);color:#1a1400;font-weight:600;}
+  .dlg-btn.primary:hover{background:#f0cd72;border-color:#f0cd72;box-shadow:0 6px 18px rgba(232,193,90,.25);}
+  .dlg.danger .dlg-btn.primary{background:var(--red);border-color:var(--red);color:#fff;}
+  .dlg.danger .dlg-btn.primary:hover{background:#e8725f;border-color:#e8725f;box-shadow:0 6px 18px rgba(224,92,75,.28);}
+
+  @keyframes maskIn{from{opacity:0;}to{opacity:1;}}
+  @keyframes maskOut{from{opacity:1;}to{opacity:0;}}
+  @keyframes dlgIn{from{opacity:0;transform:translateY(12px) scale(.97);}to{opacity:1;transform:none;}}
+  @keyframes dlgOut{from{opacity:1;transform:none;}to{opacity:0;transform:translateY(6px) scale(.985);}}
+
+  /* ---------- 全局 toast ---------- */
+  .toasts{
+    position:fixed;right:22px;top:72px;z-index:125;
+    display:flex;flex-direction:column;gap:8px;pointer-events:none;
+  }
+  .toast{
+    display:flex;align-items:flex-start;gap:9px;
+    max-width:340px;min-width:196px;padding:11px 15px;border-radius:9px;
+    background:#1c222b;border:1px solid var(--line);border-left:3px solid var(--green);
+    color:var(--ink);font-size:13px;line-height:1.55;
+    box-shadow:0 16px 38px rgba(0,0,0,.55);
+    animation:toastIn .24s var(--ease-out) both;
+  }
+  .toast.warn{border-left-color:#E8A33A;}
+  .toast.err{border-left-color:var(--red);}
+  .toast.out{animation:toastOut .18s var(--ease) forwards;}
+  @keyframes toastIn{from{opacity:0;transform:translateX(18px);}to{opacity:1;transform:none;}}
+  @keyframes toastOut{from{opacity:1;transform:none;}to{opacity:0;transform:translateX(12px);}}
+
+  /* ---------- 无障碍：尊重系统减弱动效 ---------- */
+  @media (prefers-reduced-motion: reduce){
+    *,*::before,*::after{
+      animation-duration:.01ms !important;
+      animation-iteration-count:1 !important;
+      transition-duration:.01ms !important;
+      scroll-behavior:auto !important;
+    }
+  }
+
+  /* ---------- 触屏适配（放在最后，确保覆盖通用规则） ---------- */
+  @media (max-width:1100px), (max-height:640px){
+    /* 单栏时牌面铺满整宽，不再受桌面端上限约束 */
+    .tilegrid{max-width:none;}
+    main{padding-left:8px;padding-right:8px;}
+    .dlg{padding:18px 18px 15px;border-radius:12px;}
+    .dlg-title{font-size:14px;margin-bottom:9px;}
+    .dlg-msg{font-size:13px;line-height:1.7;}
+    .dlg-acts{margin-top:16px;gap:10px;}
+    .dlg-btn{min-width:96px;padding:12px 18px;font-size:14px;border-radius:9px;}
+    .dlg-input{padding:11px 12px;font-size:15px;}
+    .toasts{right:10px;top:58px;}
+    .toast{min-width:0;max-width:min(300px,72vw);font-size:12.5px;padding:10px 13px;}
+  }
+
+</style>
+<!-- 设计令牌与视觉刷新层：必须在内联样式之后载入 -->
+<link rel="stylesheet" href="/css/theme.css">
+</head>
+<body>
+<input type="file" id="filePick" accept="image/*" style="display:none">
+<input type="color" id="colorPick" tabindex="-1" aria-hidden="true" style="position:fixed;left:-999px;top:0;width:1px;height:1px;opacity:0">
+<div class="swatch-pop" id="swatchPop" hidden></div>
+<div class="tip-pop" id="tipPop" hidden></div>
+<div class="toasts" id="toasts"></div>
+
+<div class="dlg-mask" id="dlgMask" hidden>
+  <div class="dlg" id="dlgBox" role="dialog" aria-modal="true" aria-labelledby="dlgTitle" aria-describedby="dlgMsg">
+    <div class="dlg-title" id="dlgTitle">提示</div>
+    <div class="dlg-msg" id="dlgMsg"></div>
+    <input class="dlg-input" id="dlgInput" type="text" hidden>
+    <div class="dlg-acts">
+      <button class="dlg-btn" id="dlgCancel">取消</button>
+      <button class="dlg-btn primary" id="dlgOk">确定</button>
+    </div>
+  </div>
+</div>
+<header>
+  <div class="brand">日麻直播 · <span>记谱控制台</span></div>
+  <nav class="tabs" id="tabs">
+    <button data-tab="players" class="on">选手</button>
+    <button data-tab="board">局面</button>
+    <button data-tab="win">和了</button>
+  </nav>
+  <div class="status"><span class="dot" id="dot"></span><span id="statusText">连接中</span></div>
+  <button id="btnTheme" class="btn-theme" type="button" title="切换明暗主题（浅色适合白天排练）" aria-label="切换明暗主题">
+    <svg class="ic-sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><circle cx="12" cy="12" r="4.2"/><path d="M12 2.6v2.2M12 19.2v2.2M2.6 12h2.2M19.2 12h2.2M5.4 5.4l1.6 1.6M17 17l1.6 1.6M18.6 5.4L17 7M7 17l-1.6 1.6"/></svg>
+    <svg class="ic-moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20.5 14.2A8.6 8.6 0 0 1 9.8 3.5a8.6 8.6 0 1 0 10.7 10.7Z"/></svg>
+  </button>
+  <button id="btnRoster">选手库</button>
+  <button id="btnUndo" title="Ctrl+Z：一步回到一次完整操作之前（发布和了 / 换人 / 套用阵容 / 流局 / 下一局 / 清屏…）；持点、立直、宝牌等单次调整各算一步">撤销</button>
+  <button id="btnClear" title="清掉图文层的和了 / 流局面板">清屏<i class="cd" id="clearCd" aria-hidden="true"></i></button>
+  <label class="autoclear" title="和了 / 流局结算后自动清屏；关掉则结算画面一直保留">
+    <span>自动清屏</span>
+    <select id="autoClearSel">
+      <option value="0">关</option>
+      <option value="3000">3 秒</option>
+      <option value="5000">5 秒</option>
+      <option value="8000">8 秒</option>
+      <option value="10000">10 秒</option>
+      <option value="15000">15 秒</option>
+    </select>
+  </label>
+  <button id="btnReset" class="danger">重置全场</button>
+</header>
+
+<main>
+  <section class="col col-players" id="colPlayers"></section>
+
+  <section class="col col-board">
+    <div class="card">
+      <h3>局面
+        <span class="preset-bar">
+          <select id="presetSel" title="选择即套用场况"><option value="">场况预设</option></select>
+          <button class="mini" id="btnPresetSave" title="把当前场况存为预设">存</button>
+        </span>
+      </h3>
+      <div class="row">
+        <label>场风</label>
+        <div class="seg" id="windSeg">
+          <button data-wind="E">东</button><button data-wind="S">南</button>
+        </div>
+        <label style="width:36px;text-align:right">局数</label>
+        <div class="num" id="roundNum">
+          <button data-num="-1">−</button><span class="v">1</span><button data-num="1">+</button>
+        </div>
+      </div>
+      <div class="row">
+        <label>本场</label>
+        <div class="num" id="honbaNum"><button data-h="-1">−</button><span class="v">0</span><button data-h="1">+</button></div>
+        <label style="width:36px;text-align:right">供托</label>
+        <div class="num" id="kyoNum"><button data-k="-1">−</button><span class="v">0</span><button data-k="1">+</button></div>
+      </div>
+      <div class="row" style="margin-bottom:0">
+        <label></label>
+        <button class="mini" id="btnNext" style="flex:1;padding:9px 0">下一局（亲家轮转）</button>
+        <button class="mini" id="btnRepeat" style="flex:1;padding:9px 0">连庄</button>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="tile-head">
+        <h3>牌面输出<span class="rule-i" id="tileRule" role="button" tabindex="0" aria-label="牌数规则">?</span></h3>
+        <div class="seg" id="tileModeSeg">
+          <button data-mode="dora" class="on">宝牌表示牌</button>
+          <button data-mode="win">和了牌</button>
+        </div>
+        <div class="dora-strip" id="doraStrip"></div>
+      </div>
+      <div class="tilegrid" id="tileGrid"></div>
+    </div>
+
+    <div class="card">
+      <h3>流局</h3>
+      <div class="whos" id="drawWhos"></div>
+      <button class="mini" id="btnDraw" style="width:100%;padding:9px 0">发布流局（听牌者收 3000）</button>
+    </div>
+  </section>
+
+  <section class="col col-win">
+    <div class="card win-card">
+      <h3>和了计算</h3>
+
+      <div class="win-top">
+        <div class="whos" id="whos"></div>
+
+        <div class="row">
+          <label>方式</label>
+          <div class="seg" id="kindSeg">
+            <button data-kind="tsumo">自摸</button><button data-kind="ron">荣和</button>
+          </div>
+          <select id="fromSel"></select>
+          <div class="seg yaku-tab" id="yakuTab" role="tablist" aria-label="役种类型">
+            <button data-yaku-tab="normal" class="on" role="tab" aria-selected="true">常规</button>
+            <button data-yaku-tab="yakuman" role="tab" aria-selected="false">役满</button>
+          </div>
+        </div>
+
+        <div class="chips" id="yakuChips"></div>
+        <div class="yaku-rule" id="yakuRule">灰色表示与已选役种或和了方式冲突，不可点选</div>
+      </div>
+
+      <div class="win-dock">
+        <div class="steppers">
+          <div class="step" data-k="dora"><span>宝牌</span><button data-d="-1">−</button><b>0</b><button data-d="1">+</button></div>
+          <div class="step" data-k="ura"><span>里宝</span><button data-d="-1">−</button><b>0</b><button data-d="1">+</button></div>
+          <div class="step" data-k="aka"><span>赤宝</span><button data-d="-1">−</button><b>0</b><button data-d="1">+</button></div>
+          <div class="step" data-k="adj"><span>修正</span><button data-d="-1">−</button><b>0</b><button data-d="1">+</button></div>
+        </div>
+
+        <div class="row">
+          <label>符数</label>
+          <div class="fu-row" id="fuRow" role="group" aria-label="符数"></div>
+          <i class="vsep" aria-hidden="true"></i>
+          <button type="button" class="closed-toggle on" id="btnClosed" aria-pressed="true" title="门清 / 非门清：非门清时食下役自动按减番计">门清</button>
+        </div>
+
+        <div class="winhint"><span>和了牌</span><b id="winTileHint">未设置</b></div>
+
+        <div class="preview">
+          <div class="pv-main">
+            <div class="pv-label">预计点数</div>
+            <div class="top">
+              <span class="hanfu" id="pvHanfu">0番 30符</span>
+              <span class="limit" id="pvLimit"></span>
+              <span class="total" id="pvTotal">0</span>
+            </div>
+            <div class="pay" id="pvPay"></div>
+            <div class="pv-hint" id="pvHint">选择役种后自动计算点数</div>
+          </div>
+        </div>
+
+        <button class="publish" id="btnPublish">发布和了</button>
+        <div class="hint">
+          发布后图文层播放和了演出，四家持点自动结算、供托归和了者。<br>
+          <span class="kbd">空格</span> 在图文层隐藏和了面板 · <span class="kbd">Ctrl+Z</span> 撤销一次完整操作
+        </div>
+      </div>
+    </div>
+
+  </section>
+</main>
+
+<div class="modal" id="waitModal" hidden>
+  <div class="modal-box wait-box">
+    <div class="m-head">
+      <b id="waitTitle">听牌</b>
+      <span class="m-sub">点选听牌张（可多选），保存后才会显示在卡片上</span>
+      <button class="mini" id="waitClose">取消</button>
+    </div>
+    <div class="m-body">
+      <div class="wait-grid" id="waitGrid"></div>
+    </div>
+    <div class="m-foot">
+      <span class="m-tip" id="waitTip">未选择</span>
+      <button class="mini" id="waitClear">清空</button>
+      <button class="mini primary" id="waitSave">保存</button>
+    </div>
+  </div>
+</div>
+
+<div class="modal" id="rosterModal" hidden>
+  <div class="modal-box">
+    <div class="m-head">
+      <b>选手库</b>
+      <span class="m-sub">保存在本机 roster.json，重启后仍在</span>
+      <button class="mini" id="rosterClose">关闭</button>
+    </div>
+    <div class="m-body">
+      <div class="m-sec">
+        <h4>当前四家</h4>
+        <div class="m-list" id="curSeats"></div>
+      </div>
+      <div class="m-sec">
+        <h4>已存选手 <span id="rpCount"></span></h4>
+        <div class="m-list" id="rosterPlayers"></div>
+      </div>
+      <div class="m-sec">
+        <h4>阵容</h4>
+        <div class="m-newline">
+          <input id="lineupName" placeholder="阵容名称，如「常规四人」">
+          <button class="mini" id="saveLineup">把当前四家存为阵容</button>
+        </div>
+        <div class="m-list" id="rosterLineups"></div>
+      </div>
+      <div class="m-sec">
+        <h4>场况预设</h4>
+        <div class="m-list" id="rosterPresets"></div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<script src="/js/tile-count.js"></script>
+<script src="/js/yaku-shape.js"></script>
+<script nonce="__CSP_NONCE__">
+const SUIT = {m:'万',p:'筒',s:'索'};
+const ZI = ['','东','南','西','北','白','发','中'];
+const $ = (s) => document.querySelector(s);
+const API_HEADERS = { 'Content-Type': 'application/json', 'X-Zhibo-Client': 'panel' };
+const esc = (value) => String(value == null ? '' : value).replace(/[&<>"']/g, (c) => ({
+  '&':'&amp;', '<':'&lt;', '>':'&gt;', '"':'&quot;', "'":'&#39;'
+}[c]));
+const safeTile = (value) => /^(?:[mps][1-9]r?|z[1-7])$/.test(String(value || '')) ? String(value) : '';
+
+let state = null;
+let tileMode = 'dora';
+let winTile = null;
+let kind = 'tsumo';
+let winner = 0;
+let from = 1;
+
+/* ---------- 通信 ---------- */
+/* 撤销粒度：一次完整操作只留一个撤销点。同一次操作里的多条请求共用一个 group，
+   服务端只在组内第一条请求前拍照；单独一步的操作（持点、立直、宝牌…）照常各算一步。 */
+let undoGroup = null;
+let undoGroupLabel = '';
+
+async function act(type, payload = {}, opts = {}){
+  const body = { type, payload };
+  if(undoGroup) body.group = undoGroup;
+  /* 组名只跟着组内第一条请求走，后面几条不再单独命名 */
+  const label = opts.label || undoGroupLabel;
+  if(label) body.label = label;
+  undoGroupLabel = '';
+  const r = await fetch('/api/action', {
+    method:'POST', headers: API_HEADERS,
+    body: JSON.stringify(body)
+  });
+  return r.json();
+}
+
+/* 把一次操作里的多条请求合成一个撤销点；嵌套调用沿用外层的 group */
+function grouped(fn, label){
+  if(undoGroup) return Promise.resolve().then(fn);
+  undoGroup = 'g' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
+  undoGroupLabel = label || '';
+  return Promise.resolve().then(fn).finally(() => { undoGroup = null; undoGroupLabel = ''; });
+}
+
+const es = new EventSource('/events');
+es.onopen = () => { $('#dot').classList.remove('off'); $('#statusText').textContent = '已连接'; };
+es.onerror = () => { $('#dot').classList.add('off'); $('#statusText').textContent = '连接断开，重试中'; };
+es.onmessage = (e) => { state = JSON.parse(e.data); render(); };
+
+/* ---------- 构建选手卡 ---------- */
+/* ---------- 队色预设 ---------- */
+const SWATCH = [
+  '#E24B4A', '#F0A32A', '#E8C15A', '#8CB63C', '#2E8B57', '#1BA8A0',
+  '#2C7BC0', '#4A5BC4', '#8B5CF6', '#C4458F', '#E8558E', '#8A94A6'
+];
+let swatchSeat = -1;
+
+function setSeatColor(i, color){
+  const arr = state.players.map((p, k) => (k === i ? { ...p, color } : p));
+  act('init', { players: arr }, { label: '更换队色' });
+}
+
+function closeSwatch(){
+  const pop = $('#swatchPop');
+  if(pop) pop.hidden = true;
+  swatchSeat = -1;
+}
+
+function openSwatch(i, anchor){
+  if(!state) return;
+  swatchSeat = i;
+  const pop = $('#swatchPop');
+  const cur = String(state.players[i].color || '').toUpperCase();
+  pop.innerHTML = SWATCH.map((c) =>
+    `<button data-c="${c}" class="${c.toUpperCase() === cur ? 'on' : ''}" style="--sw:${c}" title="${c}"></button>`
+  ).join('') + '<button class="sw-custom">自定义…</button>';
+  pop.hidden = false;
+  const r = anchor.getBoundingClientRect();
+  const pr = pop.getBoundingClientRect();
+  // 优先落到卡片下方，空间不足时翻到上方，避免遮挡正在改的这张卡
+  const below = r.bottom + 6;
+  const top = below + pr.height > innerHeight - 8
+    ? Math.max(8, r.top - pr.height - 6)
+    : below;
+  pop.style.left = Math.max(8, Math.min(innerWidth - pr.width - 8, r.left)) + 'px';
+  pop.style.top = top + 'px';
+}
+
+$('#swatchPop').addEventListener('click', (e) => {
+  const b = e.target.closest('button');
+  if(!b) return;
+  if(b.dataset.c && swatchSeat >= 0){
+    setSeatColor(swatchSeat, b.dataset.c);
+    closeSwatch();
+    return;
+  }
+  if(b.classList.contains('sw-custom') && swatchSeat >= 0){
+    const seat = swatchSeat;
+    const inp = $('#colorPick');
+    inp.dataset.seat = String(seat);
+    inp.value = state.players[seat].color || '#888888';
+    closeSwatch();
+    inp.click();
+  }
+});
+
+$('#colorPick').onchange = () => {
+  const i = +$('#colorPick').dataset.seat;
+  if(Number.isInteger(i) && state && state.players[i]) setSeatColor(i, $('#colorPick').value);
+};
+
+/* ---------- 页面内提示：toast ---------- */
+function toast(text, kind, ms){
+  const host = $('#toasts');
+  if(!host) return;
+  const el = document.createElement('div');
+  el.className = 'toast' + (kind ? ' ' + kind : '');
+  el.textContent = text;
+  host.appendChild(el);
+  while(host.children.length > 3) host.removeChild(host.firstElementChild);
+  const life = ms || 2600;
+  setTimeout(() => {
+    el.classList.add('out');
+    setTimeout(() => el.remove(), 220);
+  }, life);
+}
+
+/* ---------- 页面内提示：对话框 ---------- */
+let dlgResolve = null;
+let dlgMode = 'confirm';
+let dlgPrevFocus = null;
+
+function dlgFinish(result){
+  const mask = $('#dlgMask');
+  if(!mask || mask.hidden) return;
+  const resolve = dlgResolve;
+  const mode = dlgMode;
+  dlgResolve = null;
+  mask.classList.add('out');
+  setTimeout(() => {
+    mask.hidden = true;
+    mask.classList.remove('out');
+    if(dlgPrevFocus && dlgPrevFocus.focus){
+      try { dlgPrevFocus.focus(); } catch(e){ /* ignore */ }
+    }
+    dlgPrevFocus = null;
+    if(!resolve) return;
+    if(mode === 'alert') resolve(true);
+    else if(mode === 'confirm') resolve(result !== false);
+    else resolve(result === false ? null : String(result));
+  }, 150);
+}
+
+function uiDialog(opts){
+  const o = Object.assign(
+    { title: '提示', message: '', okText: '确定', cancelText: '取消', cancel: true, danger: false, mode: 'confirm' },
+    opts
+  );
+  return new Promise((resolve) => {
+    const mask = $('#dlgMask');
+    if(!mask){ resolve(o.mode === 'confirm' ? true : (o.mode === 'alert' ? true : null)); return; }
+    dlgResolve = resolve;
+    dlgMode = o.mode;
+    dlgPrevFocus = document.activeElement;
+    $('#dlgTitle').textContent = o.title;
+    $('#dlgMsg').textContent = o.message;
+    $('#dlgBox').classList.toggle('danger', !!o.danger);
+    $('#dlgOk').textContent = o.okText;
+    const cancelBtn = $('#dlgCancel');
+    cancelBtn.style.display = o.cancel ? '' : 'none';
+    cancelBtn.textContent = o.cancelText;
+    const inp = $('#dlgInput');
+    if(o.mode === 'prompt'){
+      inp.hidden = false;
+      inp.value = o.value === undefined ? '' : String(o.value);
+    }else{
+      inp.hidden = true;
+      inp.value = '';
+    }
+    mask.hidden = false;
+    setTimeout(() => {
+      if(o.mode === 'prompt'){ inp.focus(); inp.select(); }
+      else $('#dlgOk').focus();
+    }, 180);
+  });
+}
+
+const uiAlert = (message, opts) => uiDialog(Object.assign({ mode:'alert', title:'提示', cancel:false, message }, opts));
+const uiConfirm = (message, opts) => uiDialog(Object.assign({ mode:'confirm', title:'请确认', message }, opts));
+const uiPrompt = (message, value, opts) => uiDialog(Object.assign({ mode:'prompt', title:'请输入', message, value }, opts));
+
+$('#dlgOk').onclick = () => {
+  const inp = $('#dlgInput');
+  dlgFinish(inp.hidden ? true : inp.value);
+};
+$('#dlgCancel').onclick = () => dlgFinish(false);
+$('#dlgMask').onclick = (e) => { if(e.target.id === 'dlgMask') dlgFinish(false); };
+
+document.addEventListener('keydown', (e) => {
+  const mask = $('#dlgMask');
+  if(!mask || mask.hidden) return;
+  if(e.key === 'Escape'){
+    e.preventDefault();
+    e.stopPropagation();
+    dlgFinish(false);
+  }else if(e.key === 'Enter'){
+    if(e.target && e.target.tagName === 'TEXTAREA') return;
+    e.preventDefault();
+    e.stopPropagation();
+    $('#dlgOk').click();
+  }else if(e.key === 'Tab'){
+    // 焦点锁在对话框内
+    const focusables = [...mask.querySelectorAll('button:not([style*="display: none"]), input:not([hidden])')];
+    if(!focusables.length) return;
+    const first = focusables[0], last = focusables[focusables.length - 1];
+    if(e.shiftKey && document.activeElement === first){ e.preventDefault(); last.focus(); }
+    else if(!e.shiftKey && document.activeElement === last){ e.preventDefault(); first.focus(); }
+  }
+}, true);
+
+/* ---------- 操作反馈气泡 ---------- */
+let tipTimer = 0;
+function tipAt(anchor, text, kind, ms){
+  const t = $('#tipPop');
+  if(!t) return;
+  t.textContent = text;
+  t.className = 'tip-pop' + (kind ? ' ' + kind : '');
+  t.hidden = false;
+  const r = anchor && anchor.getBoundingClientRect
+    ? anchor.getBoundingClientRect()
+    : { left: innerWidth / 2, top: innerHeight / 2, width: 0, height: 0 };
+  const tr = t.getBoundingClientRect();
+  t.style.left = Math.max(8, Math.min(innerWidth - tr.width - 8, r.left + r.width / 2 - tr.width / 2)) + 'px';
+  t.style.top = Math.max(8, r.top - tr.height - 9) + 'px';
+  clearTimeout(tipTimer);
+  t.classList.remove('out');
+  tipTimer = setTimeout(() => {
+    t.classList.add('out');
+    setTimeout(() => { t.hidden = true; t.classList.remove('out'); }, 170);
+  }, ms || 1750);
+}
+
+document.addEventListener('click', (e) => {
+  const pop = $('#swatchPop');
+  if(!pop || pop.hidden) return;
+  if(pop.contains(e.target)) return;
+  closeSwatch();
+});
+document.addEventListener('keydown', (e) => { if(e.key === 'Escape') closeSwatch(); });
+
+function buildPlayers(){
+  const host = $('#colPlayers');
+  host.innerHTML = '';
+  for(let i = 0; i < 4; i++){
+    const wrap = document.createElement('div');
+    wrap.className = 'pwrap';
+    const waitRow = document.createElement('div');
+    waitRow.className = 'pwait-row';
+    waitRow.dataset.wi = i;
+    waitRow.hidden = true;
+    wrap.appendChild(waitRow);
+
+    const el = document.createElement('div');
+    el.className = 'pcard';
+    el.dataset.i = i;
+    el.innerHTML = `
+      <button class="bar" title="点击设置队色"></button>
+      <div class="prow">
+        <button class="ava-btn" title="点击上传头像"><span class="ini"></span><img alt=""></button>
+        <input class="in-name" data-f="name" placeholder="选手名">
+        <span class="pid" title="选手唯一 ID"></span>
+        <span class="seat"></span>
+      </div>
+      <input class="in-team" data-f="team" placeholder="队伍 / 头衔">
+      <div class="pscore"><span class="val">25000</span></div>
+      <div class="pbtns">
+        <button data-score="-10000">−1万</button>
+        <button data-score="-1000">−1000</button>
+        <button data-score="1000">+1000</button>
+        <button data-score="10000">+1万</button>
+      </div>
+      <div class="pfoot">
+        <button class="wait-btn">听牌</button>
+        <button class="riichi-btn">立直</button>
+        <button class="dealer-btn">亲家</button>
+      </div>`;
+    wrap.appendChild(el);
+    host.appendChild(wrap);
+
+    el.querySelectorAll('[data-score]').forEach(b => {
+      b.onclick = () => {
+        const d = +b.dataset.score;
+        act('score', { index:i, delta:d }, { label: `持点 ${d > 0 ? '+' : '−'}${Math.abs(d).toLocaleString('en-US')}` });
+      };
+    });
+    el.querySelector('.riichi-btn').onclick = () => {
+      if(state.players[i].riichi) act('unriichi', { index:i });
+      else act('riichi', { index:i });
+    };
+    el.querySelector('.wait-btn').onclick = () => openWaitModal(i);
+    el.querySelector('.dealer-btn').onclick = () => act('init', { dealerIndex:i }, { label: '设置亲家' });
+    el.querySelectorAll('input[data-f]').forEach(inp => {
+      inp.onchange = () => {
+        const arr = state.players.map((p, k) => k === i ? { ...p, [inp.dataset.f]: inp.value } : p);
+        act('init', { players: arr }, { label: '编辑选手资料' });
+      };
+    });
+
+    const av = el.querySelector('.ava-btn');
+    av.onclick = () => { pickTarget = { kind: 'avatar', index: i }; filePick.click(); };
+
+    el.querySelector('.bar').onclick = (e) => {
+      e.stopPropagation();
+      openSwatch(i, e.currentTarget);
+    };
+  }
+
+}
+
+/* ---------- 图片上传 ---------- */
+let pickTarget = null;
+const filePick = document.getElementById('filePick');
+
+function shrinkImage(file, max){
+  return new Promise((resolve, reject) => {
+    const img = new Image();
+    const objectUrl = URL.createObjectURL(file);
+    const cleanup = () => URL.revokeObjectURL(objectUrl);
+    img.onload = () => {
+      try {
+        const s = Math.min(1, max / Math.max(img.width, img.height));
+        const w = Math.max(1, Math.round(img.width * s));
+        const h = Math.max(1, Math.round(img.height * s));
+        const cv = document.createElement('canvas');
+        cv.width = w; cv.height = h;
+        cv.getContext('2d').drawImage(img, 0, 0, w, h);
+        const data = cv.toDataURL('image/jpeg', 0.9);
+        cleanup();
+        resolve(data);
+      } catch (e) {
+        cleanup();
+        reject(e);
+      }
+    };
+    img.onerror = (e) => { cleanup(); reject(e); };
+    img.src = objectUrl;
+  });
+}
+
+filePick.onchange = async () => {
+  const f = filePick.files[0];
+  filePick.value = '';
+  if(!f || !pickTarget) return;
+  const kind = pickTarget.kind, index = pickTarget.index;
+  pickTarget = null;
+  try{
+    const dataUrl = await shrinkImage(f, kind === 'logo' ? 900 : 480);
+    const r = await fetch('/api/upload', {
+      method: 'POST', headers: API_HEADERS,
+      body: JSON.stringify({ kind, index, dataUrl })
+    }).then((x) => x.json());
+    if(!r.ok) toast('上传失败：' + (r.error || '未知错误'), 'err');
+  }catch(e){
+    toast('图片读取失败，请换一张试试', 'err');
+  }
+};
+
+/* ---------- 宝牌选择器 ---------- */
+function buildTileGrid(){
+  const grid = $('#tileGrid');
+  const list = [];
+  ['m','p','s'].forEach(s => {
+    for(let n = 1; n <= 9; n++){
+      list.push({ id:`${s}${n}`, n, s:SUIT[s] });
+      if(n === 5) list.push({ id:`${s}5r`, n:5, s:SUIT[s], red:true });
+    }
+  });
+  for(let n = 1; n <= 7; n++) list.push({ id:`z${n}`, n:ZI[n], z:true });
+
+  grid.innerHTML = '';
+  list.forEach(t => {
+    const b = document.createElement('button');
+    b.className = 'tsel' + (t.z ? ' z' : '') + (t.red ? ' red' : '');
+    b.dataset.tile = t.id;
+    b.innerHTML = `<img src="/assets/tiles/${t.id}.png" alt="${t.id}" draggable="false"><i class="cnt"></i>`;
+    b.onclick = () => {
+      const T = window.TileCount;
+      const doras = state.doras || [];
+      if(tileMode === 'dora'){
+        const chk = T.canAddDora({ doras, win: countedWinTile(), tile: t.id });
+        if(!chk.ok){ toast(limitText(t.id, chk, 'dora'), 'err'); return; }
+        if(doras.length >= 5){ toast('宝牌指示牌最多 5 张', 'err'); return; }
+        act('doraAdd', { tile: t.id });
+      }else{
+        if(winTile === t.id){ winTile = null; refreshTileGrid(); return; }
+        const chk = T.canSetWin({ doras, tile: t.id });
+        if(!chk.ok){ toast(limitText(t.id, chk, 'win'), 'err'); return; }
+        winTile = t.id;
+        refreshTileGrid();
+      }
+    };
+    grid.appendChild(b);
+  });
+}
+
+/* ---------- 和了面板 ---------- */
+const YAKU = [
+  ['立直',1],['一发',1],['门前清自摸',1],['平和',1],['断幺九',1],['一杯口',1],
+  ['役牌·白',1],['役牌·发',1],['役牌·中',1],['役牌·场风',1],['役牌·自风',1],
+  ['岭上开花',1],['抢杠',1],['海底摸月',1],['河底捞鱼',1],
+  ['两立直',2],['三色同顺',2],['一气通贯',2],['混全带幺九',2],['七对子',2],
+  ['对对和',2],['三暗刻',2],['三色同刻',2],['小三元',2],['混老头',2],['三杠子',2],
+  ['混一色',3],['纯全带幺九',3],['二杯口',3],['清一色',6]
+];
+/* 单个役满一律 1 倍：十三面、单骑、纯正、大四喜都不额外翻倍 */
+const YAKUMAN = [
+  '国士无双','国士无双十三面','四暗刻','四暗刻单骑',
+  '大三元','小四喜','大四喜','字一色',
+  '绿一色','清老头','九莲宝灯','纯正九莲宝灯',
+  '四杠子','天和','地和'
+];
+/* 役满互斥：同一牌型的两种形态，以及牌型本身无法共存的组合 */
+const YAKUMAN_EXCL = [
+  // 同牌型不同形态
+  ['国士无双','国士无双十三面'],
+  ['四暗刻','四暗刻单骑'],
+  ['九莲宝灯','纯正九莲宝灯'],
+  ['小四喜','大四喜'],
+  ['天和','地和'],
+
+  // 字一色：全是字牌，没有数牌
+  ['字一色','绿一色'], ['字一色','清老头'],
+  ['字一色','九莲宝灯'], ['字一色','纯正九莲宝灯'],
+
+  // 绿一色：只有 2/3/4/6/8 索 + 发，没有万筒、没有其他字牌
+  ['绿一色','清老头'],
+  ['绿一色','九莲宝灯'], ['绿一色','纯正九莲宝灯'],
+  ['绿一色','大三元'], ['绿一色','小四喜'], ['绿一色','大四喜'],
+
+  // 清老头：全是数牌 1/9，完全没有字牌
+  ['清老头','九莲宝灯'], ['清老头','纯正九莲宝灯'],
+  ['清老头','大三元'], ['清老头','小四喜'], ['清老头','大四喜'],
+
+  // 九莲宝灯：单花色 1~9，门前清，开杠即破坏牌型
+  ['九莲宝灯','大三元'], ['九莲宝灯','小四喜'], ['九莲宝灯','大四喜'],
+  ['九莲宝灯','四杠子'],
+  ['纯正九莲宝灯','大三元'], ['纯正九莲宝灯','小四喜'], ['纯正九莲宝灯','大四喜'],
+  ['纯正九莲宝灯','四杠子'],
+
+  // 大三元 3 副字刻 + 四喜 3~4 副风刻，面子数放不下
+  ['大三元','小四喜'], ['大三元','大四喜']
+];
+
+/* 国士是 13 种幺九字牌各一张的特殊牌型：不存在刻子与顺子 */
+const KOKUSHI_KEYS = ['国士无双', '国士无双十三面'];
+const NO_KOKUSHI = [
+  '四暗刻', '四暗刻单骑', '大三元', '小四喜', '大四喜',
+  '字一色', '绿一色', '清老头', '九莲宝灯', '纯正九莲宝灯', '四杠子'
+];
+KOKUSHI_KEYS.forEach((k) => {
+  NO_KOKUSHI.forEach((x) => YAKUMAN_EXCL.push([k, x]));
+});
+const YEXCL = {};
+YAKUMAN_EXCL.forEach(([a, b]) => {
+  (YEXCL[a] = YEXCL[a] || []).push(b);
+  (YEXCL[b] = YEXCL[b] || []).push(a);
+});
+const picked = new Set();
+/* 标记为「食下」的役种（副露后按减番计）。只有 KUISAGARI 里的役种能进这个集合 */
+const pickedOpen = new Set();
+/* 手牌是否门清：由「符数」右侧的开关控制；非门清时食下役自动减番，不再逐个别手动选 */
+let closedHand = true;
+/* 食下减番表：门清 → 副露 的番数。只有这些役种存在食下情形 */
+const KUISAGARI = {
+  '三色同顺': 1,
+  '一气通贯': 1,
+  '混全带幺九': 1,
+  '纯全带幺九': 2,
+  '混一色': 2,
+  '清一色': 5
+};
+/* 这些役种只在门清时成立，一旦有食下标记就不能再选 */
+const MENZEN_ONLY = ['立直', '两立直', '一发', '门前清自摸', '平和', '一杯口', '二杯口', '七对子'];
+
+const pickedYakuman = new Set();
+let yakuMode = 'normal';   // 'normal' | 'yakuman'
+const counters = { dora:0, ura:0, aka:0, adj:0 };
+
+
+
+/* 面板沿用「两立直」（与主流平台一致），双立直 / 两立直 为同一役种 */
+const YAKU_ALIAS = { '两立直': '双立直（两立直）· 2 番，与立直不叠加' };
+const TSUMO_ONLY = ['门前清自摸', '海底摸月', '岭上开花'];
+const RON_ONLY = ['抢杠', '河底捞鱼'];
+const REQUIRES = { '一发': ['立直', '两立直'] };
+
+/* 牌型互斥由「4 面子 + 1 雀头」的结构求解得出（见 /yaku-shape.js）：
+   每个役种声明它需要的面子（顺子/刻子、花色、点数、成对关系）与牌面限制，
+   再把它们往 4 个槽里放，放不下即为互斥。这样不会再漏「二杯口 × 三色」这类组合。
+   此处只保留缓存与非结构性规则。 */
+const shapeCache = new Map();
+function shapeFeasible(names){
+  if(names.length < 2) return true;
+  const key = names.slice().sort().join('|');
+  if(!shapeCache.has(key)) shapeCache.set(key, window.YakuShape.feasible(names));
+  return shapeCache.get(key);
+}
+
+let manualFu = 30;
+
+function lockedSet(){
+  const locked = new Set();
+  picked.forEach((n) => {
+    const reqs = REQUIRES[n] || [];
+    if(!reqs.length) return;
+    /* 只锁「当前唯一在满足依赖」的那个：一发 + 双立直时锁双立直，不再把立直一起锁死 */
+    const have = reqs.filter((r) => picked.has(r));
+    if(have.length === 1) locked.add(have[0]);
+  });
+  return locked;
+}
+
+/* 符数锁定：七对子 25；平和自摸 20；平和荣和 30 */
+function fuLock(){
+  if(yakuMode === 'yakuman') return { v: 30, why: '役满不计符' };
+  if(picked.has('七对子')) return { v: 25, why: '七对子固定 25 符' };
+  if(picked.has('平和')){
+    return kind === 'tsumo'
+      ? { v: 20, why: '平和自摸固定 20 符' }
+      : { v: 30, why: '平和荣和固定 30 符' };
+  }
+  return null;
+}
+
+/* 返回不可选原因，空串表示可选 */
+function offReason(name){
+  if(picked.has(name)) return '';
+  if(kind === 'ron' && TSUMO_ONLY.includes(name)) return '荣和不能使用「' + name + '」';
+  if(kind === 'tsumo' && RON_ONLY.includes(name)) return '自摸不能使用「' + name + '」';
+  /* 时点冲突（第几巡）：结构求解看不到，单独先判一次，以便给出具体原因 */
+  const timing = window.YakuShape.timingConflict([...picked, name]);
+  if(timing) return timing;
+  /* 组合升格为役满（如三张三元牌 → 大三元） */
+  const combo = window.YakuShape.comboConflict([...picked, name]);
+  if(combo) return combo;
+  const hit = window.YakuShape.conflictWith(name, [...picked]);
+  if(hit) return hit.reason;
+  /* 上位役会取代下位役：整体校验前先把被包含的删掉，否则会自相矛盾 */
+  const absorbed = window.YakuShape.contains[name] || [];
+  const next = [...picked].filter((n) => !absorbed.includes(n));
+  next.push(name);
+  if(!shapeFeasible(next)) return '与已选役种组合后牌型不成立';
+  return '';
+}
+
+/* 当前生效的符数：被规则锁定时用锁定值，否则用玩家手选值 */
+function currentFu(){
+  const lock = fuLock();
+  return lock ? lock.v : manualFu;
+}
+
+function applyFuLock(){
+  const row = $('#fuRow');
+  if(!row) return;
+  const lock = fuLock();
+  const cur = lock ? lock.v : manualFu;
+  row.querySelectorAll('.fu-btn').forEach((b) => {
+    const on = +b.dataset.fu === cur;
+    b.classList.toggle('on', on);
+    /* 锁定时不用 disabled（那样点不上、也没法给原因），改用 off + aria-disabled */
+    b.classList.toggle('off', !!lock && !on);
+    b.setAttribute('aria-disabled', lock ? 'true' : 'false');
+    b.setAttribute('aria-pressed', on ? 'true' : 'false');
+  });
+  const note = $('#fuNote');
+  if(note) note.textContent = lock ? lock.why : '';
+}
+
+function yakumanMult(){
+  return pickedYakuman.size || 1;
+}
+
+function yakumanOff(name){
+  if(pickedYakuman.has(name)) return '';
+  for(const p of pickedYakuman){
+    if((YEXCL[name] || []).includes(p)) return '同一牌型的另一种形态，只能选一个';
+  }
+  return '';
+}
+
+function syncYaku(){
+  if(yakuMode === 'yakuman'){
+    document.querySelectorAll('#yakuChips button').forEach((b) => {
+      const n = b.dataset.yname;
+      const why = yakumanOff(n);
+      b.classList.toggle('on', pickedYakuman.has(n));
+      b.classList.toggle('off', !!why);
+      b.classList.remove('locked');
+      b.setAttribute('aria-disabled', why ? 'true' : 'false');
+      b.title = why;
+    });
+    const mustTsumo = [...pickedYakuman].some((n) => n === '天和' || n === '地和');
+    document.querySelectorAll('#kindSeg button').forEach((b) => {
+      const isTsumo = b.dataset.kind === 'tsumo';
+      const off = mustTsumo && !isTsumo;
+      b.classList.toggle('off', off);
+      b.setAttribute('aria-disabled', off ? 'true' : 'false');
+      b.title = off ? '「天和 / 地和」必定是自摸' : '';
+    });
+    applyFuLock();
+    const hint = $('#yakuRule');
+    if(hint){
+      hint.textContent = pickedYakuman.size
+        ? `已选 ${pickedYakuman.size} 个役满 · 合计 ${yakumanMult()} 倍（单个役满不额外加倍）`
+          + ' · 役满不计符'
+          + (mustTsumo ? ' · 天和 / 地和必定自摸' : '')
+        : '单个役满按 1 倍计；不同役满可复合累加（如大三元 + 字一色 = 2 倍）；灰色为冲突役种';
+    }
+    return;
+  }
+
+  const locked = lockedSet();
+  document.querySelectorAll('#yakuChips button').forEach((b) => {
+    const n = b.dataset.name;
+    const why = offReason(n);
+    b.classList.toggle('on', picked.has(n));
+    b.classList.toggle('open', pickedOpen.has(n));
+    b.classList.toggle('locked', locked.has(n) && !why);
+    b.classList.toggle('off', !!why);
+    b.setAttribute('aria-disabled', why ? 'true' : 'false');
+    b.setAttribute('aria-pressed', picked.has(n) ? 'true' : 'false');
+    const baseTip = why || (locked.has(n) ? '「一发」需要立直或双立直，先取消「一发」才能移除' : '') || YAKU_ALIAS[n] || '';
+    const openTip = KUISAGARI[n] != null
+      ? `左键按 ${hanOf(n)} 番 / 右键按食下 ${KUISAGARI[n]} 番`
+      : '';
+    b.title = [baseTip, openTip].filter(Boolean).join(' · ');
+  });
+
+  const blockTsumo = [...picked].some((n) => RON_ONLY.includes(n));
+  const blockRon = [...picked].some((n) => TSUMO_ONLY.includes(n));
+  document.querySelectorAll('#kindSeg button').forEach((b) => {
+    const isTsumo = b.dataset.kind === 'tsumo';
+    const off = isTsumo ? blockTsumo : blockRon;
+    b.classList.toggle('off', off);
+    b.setAttribute('aria-disabled', off ? 'true' : 'false');
+    b.title = off
+      ? (isTsumo ? '已选抢杠 / 河底捞鱼，只能荣和' : '已选门前清自摸 / 海底摸月 / 岭上开花，只能自摸')
+      : '';
+  });
+
+  applyFuLock();
+
+  const hint = $('#yakuRule');
+  if(hint){
+    const lock = fuLock();
+    if(picked.size){
+      const openNote = pickedOpen.size
+        ? ' · 食下：' + [...pickedOpen].map((n) => `${n} ${KUISAGARI[n]}番`).join('、')
+        : '';
+      hint.textContent = `已选 ${picked.size} 种` + (lock ? ' · ' + lock.why : '') + openNote;
+    }else{
+      hint.textContent = '灰色表示与已选役种牌型冲突（面子数 / 花色 / 幺九限制放不下），不可点选';
+    }
+  }
+}
+
+function forceTsumo(){
+  if(kind === 'tsumo') return;
+  kind = 'tsumo';
+  document.querySelectorAll('#kindSeg button').forEach((b) =>
+    b.classList.toggle('on', b.dataset.kind === 'tsumo'));
+  const fs = $('#fromSel');
+  if(fs) fs.style.display = 'none';
+}
+
+function setKind(k){
+  const blocked = k === 'tsumo'
+    ? [...picked].some((n) => RON_ONLY.includes(n))
+    : [...picked].some((n) => TSUMO_ONLY.includes(n));
+  if(blocked) return false;
+  if(k === 'ron' && yakuMode === 'yakuman' &&
+     [...pickedYakuman].some((n) => n === '天和' || n === '地和')) return false;
+  kind = k;
+  document.querySelectorAll('#kindSeg button').forEach((b) => b.classList.toggle('on', b.dataset.kind === k));
+  const fromSel = $('#fromSel');
+  if(fromSel) fromSel.style.display = k === 'ron' ? '' : 'none';
+  return true;
+}
+
+function toggleYakuman(name, btn){
+  const why = yakumanOff(name);
+  if(why){
+    btn.classList.remove('deny'); void btn.offsetWidth; btn.classList.add('deny');
+    return;
+  }
+  if(pickedYakuman.has(name)) pickedYakuman.delete(name);
+  else {
+    pickedYakuman.add(name);
+    if(name === '天和' || name === '地和') forceTsumo();
+  }
+  syncYaku();
+  preview();
+}
+
+/* 食下集合由门清开关派生：门清 → 空；非门清 → 所有已选的可食下役 */
+function syncOpenState(){
+  if(closedHand){
+    pickedOpen.clear();
+    return;
+  }
+  for(const n of [...pickedOpen]) if(!picked.has(n)) pickedOpen.delete(n);
+  picked.forEach((n) => { if(KUISAGARI[n] != null) pickedOpen.add(n); });
+}
+
+function updateClosedBtn(){
+  const b = $('#btnClosed');
+  if(!b) return;
+  b.textContent = closedHand ? '门清' : '非门清';
+  b.classList.toggle('on', closedHand);
+  b.classList.toggle('openhand', !closedHand);
+  b.setAttribute('aria-pressed', closedHand ? 'true' : 'false');
+  b.title = closedHand
+    ? '当前门清：食下役按满番计。点击切换为非门清'
+    : '当前非门清：食下役自动按减番计，不可逐项手动选择。点击切回门清';
+}
+
+/* 切到非门清时，门清役已不成立，按高点法习惯直接移除并提示 */
+function setClosedHand(v, silent){
+  closedHand = !!v;
+  let removed = [];
+  if(!closedHand){
+    removed = [...picked].filter((n) => MENZEN_ONLY.includes(n));
+    removed.forEach((n) => { picked.delete(n); pickedOpen.delete(n); });
+  }
+  syncOpenState();
+  updateClosedBtn();
+  syncYaku();
+  preview();
+  if(removed.length && !silent) toast(`已切换为「非门清」，移除门清役：${removed.join('、')}`);
+}
+
+/* 食下 = 副露，和门清役互斥（牌型求解看不到「是否副露」，这里单独判） */
+function openConflict(name){
+  if(!closedHand && MENZEN_ONLY.includes(name)) return '当前为「非门清」，不能选门清役「' + name + '」';
+  return '';
+}
+
+/* 左键：选中 / 取消。食下不再由逐项点击决定，而是跟随「门清」开关 */
+function toggleYaku(name, btn){
+  const why = offReason(name) || (picked.has(name) ? '' : openConflict(name));
+  if(why){
+    btn.classList.remove('deny'); void btn.offsetWidth; btn.classList.add('deny');
+    tipAt(btn, why, 'warn');
+    return;
+  }
+  if(picked.has(name)){
+    if(lockedSet().has(name)){
+      btn.classList.remove('deny'); void btn.offsetWidth; btn.classList.add('deny');
+      tipAt(btn, '「一发」需要立直或双立直，先取消「一发」才能移除', 'warn');
+      return;
+    }
+    picked.delete(name);
+    pickedOpen.delete(name);
+  }else{
+    picked.add(name);
+    const reqs = REQUIRES[name] || [];
+    if(reqs.length && !reqs.some((r) => picked.has(r))) picked.add(reqs[0]);
+    /* 上位役包含下位役：按高点法只计上位役，下位役自动移除 */
+    const absorbed = (window.YakuShape.contains[name] || []).filter((n) => picked.has(n));
+    absorbed.forEach((n) => { picked.delete(n); pickedOpen.delete(n); });
+    if(absorbed.length) tipAt(btn, `已按「${name}」计分，自动移除「${absorbed.join('、')}」`);
+  }
+  syncOpenState();
+  syncYaku();
+  preview();
+}
+
+/* 生成一颗役种按钮：番数由分组标签承担，按钮上不再重复 */
+function yakuChip(name, han, yakuman){
+  const b = document.createElement('button');
+  if(yakuman){ b.dataset.yname = name; b.textContent = name; }
+  else { b.dataset.name = name; b.textContent = name; }
+  b.title = yakuman ? `${name}（役满）` : `${name} · ${han}番`;
+  return b;
+}
+
+function yakuGroup(label, items){
+  const group = document.createElement('div');
+  group.className = 'yaku-group';
+  if(label){
+    const tag = document.createElement('span');
+    tag.className = 'yaku-han';
+    tag.textContent = label;
+    group.appendChild(tag);
+  }
+  const box = document.createElement('div');
+  box.className = 'yaku-items';
+  items.forEach((el) => box.appendChild(el));
+  group.appendChild(box);
+  return group;
+}
+
+function renderChips(mode = yakuMode){
+  const host = $('#yakuChips');
+  host.innerHTML = '';
+  host.classList.toggle('yakuman-mode', mode === 'yakuman');
+
+  if(mode === 'yakuman'){
+    /* 役满没有番数，用「役满」作分组标签，切换页签时按钮左缘不跳动 */
+    host.appendChild(yakuGroup('役满', YAKUMAN.map((n) => yakuChip(n, 0, true))));
+    return;
+  }
+
+  const byHan = new Map();
+  YAKU.forEach(([name, han]) => {
+    if(!byHan.has(han)) byHan.set(han, []);
+    byHan.get(han).push(name);
+  });
+  [...byHan.keys()].sort((a, b) => a - b).forEach((han) => {
+    host.appendChild(yakuGroup(han + '番', byHan.get(han).map((n) => yakuChip(n, han, false))));
+  });
+}
+
+/* 图鉴区定高：取常规 / 役满两个页签中较高的高度，保证切页签时下方停靠区不位移。
+   窗口尺寸变化时重算；紧凑模式（单栏滚动）下不设固定高度。 */
+const DESKTOP_Q = window.matchMedia('(min-width:1101px) and (min-height:641px)');
+function reserveYakuHeight(){
+  const host = $('#yakuChips');
+  const card = host.closest('.win-card');
+  if(!card) return;
+  if(!DESKTOP_Q.matches){
+    card.style.removeProperty('--yaku-h');
+    return;
+  }
+  const keep = yakuMode;
+  host.style.height = 'auto';
+  let max = 0;
+  ['normal', 'yakuman'].forEach((m) => {
+    renderChips(m);
+    max = Math.max(max, host.scrollHeight);
+  });
+  renderChips(keep);
+  host.style.height = '';
+  card.style.setProperty('--yaku-h', Math.ceil(max) + 'px');
+  /* 卡片装不下时按差额压缩预留高度：两个页签共用同一数值，
+     因此图鉴区自己滚动，下方的宝牌 / 符数 / 点数区仍不会位移。
+     可用高度按「卡片顶部到窗口底部」算，而不是卡片自身高度——卡片是内容撑开的，
+     拿自己比自己永远不会溢出，小屏时整块超出、把发布按钮裁掉。 */
+  for(let i = 0; i < 4; i++){
+    const avail = window.innerHeight - card.getBoundingClientRect().top - 2;
+    const over = card.scrollHeight - avail;
+    if(over <= 3) break;
+    const cur = parseFloat(getComputedStyle(card).getPropertyValue('--yaku-h')) || max;
+    const next = Math.max(72, cur - over - 1);
+    if(next >= cur) break;
+    card.style.setProperty('--yaku-h', Math.round(next) + 'px');
+  }
+  syncYaku();
+  updateChipScroll();
+}
+/* 内容超出定高区域时给出底部渐隐提示 */
+function updateChipScroll(){
+  const host = $('#yakuChips');
+  host.classList.toggle('scrollable', host.scrollHeight > host.clientHeight + 1);
+}
+let reserveRaf = 0;
+function scheduleReserve(){
+  cancelAnimationFrame(reserveRaf);
+  reserveRaf = requestAnimationFrame(reserveYakuHeight);
+}
+window.addEventListener('resize', scheduleReserve);
+window.addEventListener('resize', () => requestAnimationFrame(relayoutWaitRows));
+DESKTOP_Q.addEventListener('change', scheduleReserve);
+if(document.fonts && document.fonts.ready) document.fonts.ready.then(scheduleReserve);
+
+function buildYakuChips(){
+  const host = $('#yakuChips');
+  host.addEventListener('click', (e) => {
+    const b = e.target.closest('button');
+    if(!b) return;
+    if(b.dataset.yname){ toggleYakuman(b.dataset.yname, b); return; }
+    if(b.dataset.name) toggleYaku(b.dataset.name, b);
+  });
+  /* 右键 = 食下减番：只对确实存在食下的役种生效 */
+  host.addEventListener('contextmenu', (e) => {
+    const b = e.target.closest('button');
+    if(!b) return;
+    e.preventDefault();
+    if(b.dataset.yname) return;
+    const name = b.dataset.name;
+    if(!name) return;
+    if(KUISAGARI[name] == null){
+      tipAt(b, `「${name}」没有食下减番，番数不随副露变化`, 'warn', 2600);
+      return;
+    }
+    if(closedHand){
+      tipAt(b, '当前为「门清」，食下不生效；点符数右侧的「门清」按钮可切换为非门清', 'warn', 3400);
+    }else{
+      tipAt(b, `已是非门清，「${name}」自动按食下 ${KUISAGARI[name]} 番计，无需手动选择`, 'warn', 3000);
+    }
+  });
+  const btnClosed = $('#btnClosed');
+  if(btnClosed) btnClosed.onclick = () => setClosedHand(!closedHand);
+  updateClosedBtn();
+  renderChips();
+}
+
+const FU_LIST = [20, 25, 30, 40, 50, 60, 70, 80, 90, 100, 110];
+
+function buildFu(){
+  const row = $('#fuRow');
+  if(!row) return;
+  row.innerHTML = '';
+  FU_LIST.forEach((v) => {
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.className = 'fu-btn';
+    b.dataset.fu = String(v);
+    b.innerHTML = `${v}<i>符</i>`;
+    b.title = `${v} 符`;
+    b.onclick = () => {
+      const lock = fuLock();
+      if(lock){ toast(lock.why + '，符数已锁定', 'err'); return; }
+      manualFu = v;
+      applyFuLock();
+      preview();
+    };
+    row.appendChild(b);
+  });
+  manualFu = 30;
+  syncYaku();
+}
+
+/* 单役番数：标记为食下时取减番值 */
+function hanOf(name){
+  const y = YAKU.find((x) => x[0] === name);
+  if(!y) return 0;
+  if(pickedOpen.has(name) && KUISAGARI[name] != null) return KUISAGARI[name];
+  return y[1];
+}
+
+function hanTotal(){
+  let h = 0;
+  for(const n of picked) h += hanOf(n);
+  h += counters.dora + counters.ura + counters.aka + counters.adj;
+  return Math.max(0, h);
+}
+
+let pvTimer = null;
+function preview(){
+  clearTimeout(pvTimer);
+  pvTimer = setTimeout(async () => {
+    const han = hanTotal();
+    const fu = currentFu();
+    const ym = yakuMode === 'yakuman';
+    const mult = ym ? yakumanMult() : 1;
+    const r = await fetch('/api/preview', {
+      method:'POST', headers: API_HEADERS,
+      body: JSON.stringify({ han: ym ? 13 * mult : han, fu: ym ? 30 : fu, winner, from, isTsumo: kind === 'tsumo', yakuman: ym, yakumanMultiplier: mult })
+    }).then(x => x.json());
+
+    const empty = (han === 0 && !ym);
+    /* 大字 = 打点合计（各家应付之和，含场供）；场供另以「+N 场供」标在番符右侧，
+       下方收支同样拆成「基础 + 场供」，与图文层一致 */
+    const honba = Number(state.honba) || 0;
+    const hbEach = honba * (kind === 'tsumo' ? 100 : 300);
+    const hbTag = honba ? ` <i class="pv-hb">+${honba} 场供</i>` : '';
+    const hbChip = honba ? `<i class="hb">+${hbEach.toLocaleString('en-US')}</i>` : '';
+    /* 役满不计符：场供只挂在「役满」标签后面，避免和番符行重复 */
+    $('#pvHanfu').innerHTML = ym ? '' : `${han}番 ${fu}符` + (empty ? '' : hbTag);
+    $('#pvLimit').innerHTML = esc(r.result.limit || '') + (ym && !empty ? hbTag : '');
+    $('#pvTotal').textContent = empty ? '—' : r.result.total.toLocaleString('en-US');
+    $('#pvTotal').classList.toggle('dim', empty);
+    $('#pvHint').style.display = empty ? '' : 'none';
+    $('#pvPay').innerHTML = empty ? '' : r.result.payments.map(p =>
+      `${esc(state.players[p.from] && state.players[p.from].name)} <b>−${Math.max(0, p.amount - hbEach).toLocaleString('en-US')}</b>${hbChip}`
+    ).join('　') + (r.pot ? `　｜　供托 <b>+${r.pot.toLocaleString('en-US')}</b>` : '');
+  }, 90);
+}
+
+/* ---------- 渲染 ---------- */
+function render(){
+  if(!state) return;
+
+  state.players.forEach((p, i) => {
+    const el = document.querySelector(`.pcard[data-i="${i}"]`);
+    if(!el) return;
+    el.style.setProperty('--c', p.color || '#5A6472');
+    el.classList.toggle('is-dealer', i === state.dealerIndex);
+    const seatWind = ['东','南','西','北'][(i - state.dealerIndex + 4) % 4];
+    el.querySelector('.seat').textContent = seatWind;
+    const nameIn = el.querySelector('.in-name');
+    const teamIn = el.querySelector('.in-team');
+    if(document.activeElement !== nameIn) nameIn.value = p.name;
+    if(document.activeElement !== teamIn) teamIn.value = p.team;
+    const pid = el.querySelector('.pid');
+    if(pid) pid.textContent = p.id ? '#' + String(p.id).slice(-4).toUpperCase() : '';
+
+    const av = el.querySelector('.ava-btn');
+    av.style.setProperty('--c', p.color || '#5A6472');
+    av.classList.toggle('has-img', !!p.avatar);
+    if(p.avatar) av.querySelector('img').src = p.avatar;
+    av.querySelector('.ini').textContent = p.name.replace(/\s/g, '').slice(0, 1);
+
+    const v = el.querySelector('.val');
+    v.textContent = p.score.toLocaleString('en-US');
+    v.classList.toggle('neg', p.score < 0);
+    el.querySelector('.riichi-btn').classList.toggle('on', !!p.riichi);
+    el.querySelector('.dealer-btn').classList.toggle('on', i === state.dealerIndex);
+
+    /* 听牌：只显示已保存的内容，未保存（或清空）时整行不出现 */
+    const waits = Array.isArray(p.waits) ? p.waits : [];
+    const wb = el.querySelector('.wait-btn');
+    wb.classList.toggle('has', waits.length > 0);
+    wb.textContent = waits.length ? `听牌 ${waits.length}` : '听牌';
+    const row = el.closest('.pwrap').querySelector('.pwait-row');
+    updateWaitRow(row, waits);
+  });
+
+  syncAutoClear();
+  $('#windSeg').querySelectorAll('button').forEach(b => b.classList.toggle('on', b.dataset.wind === state.roundWind));
+  $('#roundNum .v').textContent = state.roundNum;
+  $('#honbaNum .v').textContent = state.honba;
+  $('#kyoNum .v').textContent = state.kyoutaku;
+
+  refreshTileGrid();
+
+  // 和了者 / 放铳者
+  const whos = $('#whos');
+  if(whos.children.length !== 4){
+    whos.innerHTML = '';
+    state.players.forEach((p, i) => {
+      const b = document.createElement('button');
+      b.dataset.i = i;
+      b.innerHTML = `${esc(p.name.split(' ')[0])}<small>${['东','南','西','北'][0]}</small>`;
+      b.onclick = () => { winner = i; if(from === i) from = (i + 1) % 4; render(); preview(); };
+      whos.appendChild(b);
+    });
+  }
+  whos.querySelectorAll('button').forEach((b, i) => {
+    const seatWind = ['东','南','西','北'][(i - state.dealerIndex + 4) % 4];
+    b.classList.toggle('on', i === winner);
+    const nm = state.players[i].name.split(' ')[0] || `${i + 1}号位`;
+    b.innerHTML = `${esc(nm)}<small>${seatWind}${i === state.dealerIndex ? ' · 亲' : ''}</small>`;
+  });
+
+  const fromSel = $('#fromSel');
+  fromSel.innerHTML = state.players.map((p, i) =>
+    `<option value="${i}" ${i === from ? 'selected' : ''}>${esc(p.name.split(' ')[0] || `${i + 1}号位`)}</option>`).join('');
+  fromSel.style.display = kind === 'ron' ? '' : 'none';
+  fromSel.onchange = () => { from = +fromSel.value; preview(); };
+
+  $('#kindSeg').querySelectorAll('button').forEach(b => b.classList.toggle('on', b.dataset.kind === kind));
+  syncYaku();
+
+  document.querySelectorAll('.steppers .step').forEach(st => {
+    st.querySelector('b').textContent = counters[st.dataset.k];
+  });
+
+  // 流局听牌选择
+  const dw = $('#drawWhos');
+  if(dw.children.length !== 4){
+    dw.innerHTML = '';
+    state.players.forEach((p, i) => {
+      const b = document.createElement('button');
+      b.dataset.i = i;
+      b.onclick = () => b.classList.toggle('on');
+      dw.appendChild(b);
+    });
+  }
+  dw.querySelectorAll('button').forEach((b, i) => {
+    b.innerHTML = `${esc(state.players[i].name.split(' ')[0] || `${i + 1}号位`)}<small>点选=听牌</small>`;
+  });
+
+  const rmod = document.getElementById('rosterModal');
+  if(rmod && !rmod.hidden) renderCurSeats();
+
+  preview();
+}
+
+function renderDoraStrip(){
+  const strip = $('#doraStrip');
+  if(!strip) return;
+  /* 与图文层一致：最多 5 个位置，超出部分不渲染 */
+  const doras = (state.doras || []).slice(0, 5);
+  strip.innerHTML = doras.map((t, i) => {
+    const tile = safeTile(t);
+    return tile
+      ? `<div class="dfill"><img src="/assets/tiles/${tile}.png" alt=""><button data-i="${i}" title="移除">×</button></div>`
+      : '';
+  }).join('')
+    + Array.from({ length: Math.max(0, 5 - doras.length) }, () => '<div class="dslot">+</div>').join('')
+    + (doras.length ? '<button class="mini dclear" id="btnDoraClear">清空</button>' : '');
+  strip.querySelectorAll('button[data-i]').forEach(b => {
+    b.onclick = () => act('doraRemove', { index: +b.dataset.i });
+  });
+  const clr = strip.querySelector('#btnDoraClear');
+  if(clr) clr.onclick = () => act('doraClear');
+}
+
+/* 参与张数统计的「和了牌」：正在编辑的优先，其次取已发布结果里的那张 */
+function countedWinTile(){
+  if(winTile) return winTile;
+  const r = state.result;
+  return (r && r.type === 'win' && r.winTile) ? r.winTile : null;
+}
+
+function limitText(id, chk, mode){
+  const name = tileLabel(id);
+  if(mode === 'dora'){
+    const bits = [];
+    if(chk.doraCount) bits.push(`指示牌 ${chk.doraCount}`);
+    if(chk.winCount) bits.push('和了牌 1');
+    return `${name} 已占 ${chk.count} 张（${bits.join(' + ')}），达到 4 张上限`;
+  }
+  return `${name} 的指示牌已有 ${chk.doraCount} 张，再作和了牌会超过 4 张`;
+}
+
+function refreshTileGrid(){
+  const doras = state.doras || [];
+  const T = window.TileCount;
+  const win = countedWinTile();
+  const usedMap = T ? T.used({ doras, win }) : {};
+
+  document.querySelectorAll('#tileGrid .tsel').forEach(b => {
+    const id = b.dataset.tile;
+    const on = tileMode === 'dora' ? doras.includes(id) : id === winTile;
+    b.classList.toggle('on', on);
+
+    /* 张数校验：指示牌与和了牌共用同一套 4 张上限，赤 5 计入本位 5 */
+    const n = usedMap[T ? T.base(id) : id] || 0;
+    const chk = T
+      ? (tileMode === 'dora'
+        ? T.canAddDora({ doras, win, tile: id })
+        : T.canSetWin({ doras, tile: id }))
+      : { ok: true };
+
+    b.classList.toggle('spent', !chk.ok);
+    b.setAttribute('aria-disabled', chk.ok ? 'false' : 'true');
+
+    const cnt = b.querySelector('.cnt');
+    if(cnt){
+      cnt.textContent = n ? String(n) : '';
+      cnt.classList.toggle('warn', n === 3);
+      cnt.classList.toggle('full', n >= 4);
+    }
+
+    if(!chk.ok) b.title = limitText(id, chk, tileMode);
+    else b.title = n ? `${tileLabel(id)} 已用 ${n}/4` : '';
+  });
+
+  const hint = $('#winTileHint');
+  if(hint) hint.textContent = winTile ? tileLabel(winTile) : '未设置';
+  renderDoraStrip();
+}
+
+document.querySelector('#tileModeSeg').onclick = (e) => {
+  const b = e.target.closest('button');
+  if(!b) return;
+  tileMode = b.dataset.mode;
+  document.querySelectorAll('#tileModeSeg button').forEach(x => x.classList.toggle('on', x.dataset.mode === tileMode));
+  refreshTileGrid();
+};
+
+function tileLabel(id){
+  const suit = id[0], red = id.endsWith('r'), num = parseInt(id[1], 10);
+  if(suit === 'z') return ZI[num];
+  return num + SUIT[suit] + (red ? '（赤）' : '');
+}
+
+/* ---------- 卡片上方听牌行 ----------
+ * 三态：
+ *   隐藏 → 显示：先占位（高度立刻到位、不做高度过渡），整行再淡入；
+ *   可见 → 换张：听牌框与竖排文字不动，只让牌面淡出 → 换内容 → 淡入；
+ *   可见 → 清空：整行原地淡出，淡出结束后才收起。
+ */
+const WAIT_FADE = 180;   // 整行出现 / 收起的淡入淡出时长
+const WAIT_TILE = 160;   // 换张时牌面淡出的等待，略短于 .16s 过渡
+
+function nextFrame(fn){
+  if(window.requestAnimationFrame) requestAnimationFrame(fn);
+  else setTimeout(fn, 16);
+}
+
+function updateWaitRow(row, waits){
+  const list = (Array.isArray(waits) ? waits : []).filter(Boolean);
+  const key = list.join(',');
+  if(key === (row.dataset.key || '') && !row.hidden) return;
+  clearTimeout(row._waitT);
+  row.dataset.key = key;
+
+  if(!list.length){
+    if(row.hidden) return;
+    row.classList.add('gone');
+    row._waitT = setTimeout(() => {
+      row.hidden = true;
+      row.classList.remove('gone');
+      row.innerHTML = '';
+    }, WAIT_FADE);
+    return;
+  }
+
+  if(row.hidden){
+    /* 先占位：空间立刻到位，透明度仍为 0，下一帧再淡入 */
+    row.hidden = false;
+    row.classList.add('gone');
+    paintWaitRow(row, list);
+    nextFrame(() => { if(row.dataset.key === key) row.classList.remove('gone'); });
+    return;
+  }
+
+  /* 可见但换张：框体不动，只让牌面这一层淡出 → 换内容 → 淡入 */
+  const box = row.querySelector('.wtiles');
+  if(!box){ paintWaitRow(row, list); return; }
+  box.classList.add('gone');
+  row._waitT = setTimeout(() => {
+    paintWaitRow(row, list);
+    nextFrame(() => { if(row.dataset.key === key) box.classList.remove('gone'); });
+  }, WAIT_TILE);
+}
+
+/* 只负责内容与折叠：一行放不下时保留能完整放下的张数，其余折成「+N」。
+   标签与牌面容器都是常驻元素（只重建里面的牌），换张时才能只淡出牌面这一层。 */
+function paintWaitRow(row, list){
+  let label = row.querySelector('.wlabel');
+  if(!label){
+    label = document.createElement('span');
+    label.className = 'wlabel';
+    label.textContent = '听牌';
+    row.appendChild(label);
+  }
+  let box = row.querySelector('.wtiles');
+  if(!box){
+    box = document.createElement('span');
+    box.className = 'wtiles';
+    row.appendChild(box);
+  }
+  box.innerHTML = '';
+
+  const imgs = list.map((t) => {
+    const img = document.createElement('img');
+    img.src = `/assets/tiles/${t}.png`;
+    img.alt = t;
+    img.draggable = false;
+    box.appendChild(img);
+    return img;
+  });
+
+  const more = document.createElement('span');
+  more.className = 'wmore';
+  more.hidden = true;
+  box.appendChild(more);
+
+  const cs = getComputedStyle(row);
+  const bcs = getComputedStyle(box);
+  const avail = row.offsetWidth - 2 - parseFloat(cs.paddingLeft || 0) - parseFloat(cs.paddingRight || 0);
+  const rowGap = parseFloat(cs.columnGap) || 2;
+  const gap = parseFloat(bcs.columnGap) || rowGap;
+  const tw = imgs[0].offsetWidth || 18;
+  const labelW = label.offsetWidth + rowGap;
+
+  /* 全放得下就到此为止 */
+  if(labelW + list.length * tw + (list.length - 1) * gap <= avail) return;
+
+  /* 先按最宽的「+NN」预留，再倒推能完整放下几张 */
+  more.hidden = false;
+  more.textContent = '+' + list.length;
+  const bw = more.offsetWidth;
+  let k = Math.floor((avail - labelW - bw) / (tw + gap));
+  k = Math.max(0, Math.min(list.length - 1, k));
+  for(let pass = 0; pass < 2; pass++){
+    imgs.forEach((img, i) => { img.hidden = i >= k; });
+    more.textContent = '+' + (list.length - k);
+    const bw2 = more.offsetWidth;
+    const k2 = Math.max(0, Math.min(list.length - 1, Math.floor((avail - labelW - bw2) / (tw + gap))));
+    if(k2 <= k) break;
+    k = k2;
+  }
+  imgs.forEach((img, i) => { img.hidden = i >= k; });
+  more.textContent = '+' + (list.length - k);
+}
+
+/* 列宽变化（含紧凑模式切页签）后重排；不可见时 clientWidth 为 0，需要重算 */
+function relayoutWaitRows(){
+  document.querySelectorAll('.pwait-row').forEach((row) => {
+    if(row.hidden) return;
+    const list = (row.dataset.key || '').split(',').filter(Boolean);
+    if(list.length) paintWaitRow(row, list);
+  });
+}
+
+/* ---------- 听牌选择弹窗 ---------- */
+const WAIT_TILES = (() => {
+  const list = [];
+  ['m', 'p', 's'].forEach((k) => { for(let i = 1; i <= 9; i++) list.push(`${k}${i}`); });
+  for(let i = 1; i <= 7; i++) list.push(`z${i}`);
+  return list;
+})();
+
+let waitTarget = -1;
+let waitSel = new Set();
+
+function openWaitModal(i){
+  if(!state || !state.players[i]) return;
+  const p = state.players[i];
+  waitTarget = i;
+  waitSel = new Set(Array.isArray(p.waits) ? p.waits : []);
+  $('#waitTitle').textContent = (p.name.split(' ')[0] || `${i + 1}号位`) + ' · 听牌';
+  renderWaitGrid();
+  $('#waitModal').hidden = false;
+}
+
+function closeWaitModal(){
+  $('#waitModal').hidden = true;
+  waitTarget = -1;
+}
+
+function updateWaitTip(){
+  const list = WAIT_TILES.filter((t) => waitSel.has(t));
+  $('#waitTip').textContent = list.length
+    ? `已选 ${list.length} 种：${list.map(tileLabel).join('、')}`
+    : '未选择';
+}
+
+function renderWaitGrid(){
+  const grid = $('#waitGrid');
+  grid.innerHTML = '';
+  WAIT_TILES.forEach((t) => {
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.className = 'wait-tile' + (waitSel.has(t) ? ' on' : '');
+    b.dataset.tile = t;
+    b.title = tileLabel(t);
+    b.setAttribute('aria-pressed', waitSel.has(t) ? 'true' : 'false');
+    b.innerHTML = `<img src="/assets/tiles/${t}.png" alt="${t}" draggable="false">`;
+    b.onclick = () => {
+      if(waitSel.has(t)) waitSel.delete(t); else waitSel.add(t);
+      const on = waitSel.has(t);
+      b.classList.toggle('on', on);
+      b.setAttribute('aria-pressed', on ? 'true' : 'false');
+      updateWaitTip();
+    };
+    grid.appendChild(b);
+  });
+  updateWaitTip();
+}
+
+$('#waitClose').onclick = closeWaitModal;
+$('#waitClear').onclick = () => { waitSel.clear(); renderWaitGrid(); };
+$('#waitSave').onclick = async () => {
+  if(waitTarget < 0) return;
+  const idx = waitTarget;
+  const waits = WAIT_TILES.filter((t) => waitSel.has(t));
+  const r = await act('setWaits', { index: idx, waits });
+  if(r && r.ok === false){ toast('保存失败：' + (r.error || '未知错误'), 'err'); return; }
+  closeWaitModal();
+  toast(waits.length ? `已保存听牌：${waits.map(tileLabel).join('、')}` : '已清空听牌');
+};
+$('#waitModal').addEventListener('click', (e) => { if(e.target.id === 'waitModal') closeWaitModal(); });
+window.addEventListener('keydown', (e) => {
+  if(e.key === 'Escape' && !$('#waitModal').hidden) closeWaitModal();
+});
+
+/* ---------- 事件绑定 ---------- */
+const TILE_RULE_TEXT = '每种牌最多 4 张：宝牌指示牌与和了牌合并计数；赤 5 与普通 5 同属一种牌。例如已有 4 张 5万指示牌时，和了牌不能再是 5万或赤 5万。';
+const ruleBtn = $('#tileRule');
+if(ruleBtn){
+  const showRule = (e) => { e.preventDefault(); tipAt(ruleBtn, TILE_RULE_TEXT, '', 5200); };
+  ruleBtn.onclick = showRule;
+  ruleBtn.onkeydown = (e) => { if(e.key === 'Enter' || e.key === ' ') showRule(e); };
+}
+
+buildPlayers();
+buildTileGrid();
+buildYakuChips();
+buildFu();
+reserveYakuHeight();
+
+$('#windSeg').onclick = (e) => {
+  const b = e.target.closest('button');
+  if(b) act('init', { roundWind: b.dataset.wind }, { label: '设置场风' });
+};
+$('#roundNum').onclick = (e) => {
+  const b = e.target.closest('button');
+  if(!b) return;
+  const next = Math.min(4, Math.max(1, state.roundNum + (+b.dataset.num)));
+  act('init', { roundNum: next }, { label: '设置局数' });
+};
+$('#honbaNum').onclick = (e) => {
+  const b = e.target.closest('button');
+  if(b) act('honba', { value: Math.max(0, state.honba + (+b.dataset.h)) });
+};
+$('#kyoNum').onclick = (e) => {
+  const b = e.target.closest('button');
+  if(b) act('kyoutaku', { value: Math.max(0, state.kyoutaku + (+b.dataset.k)) });
+};
+$('#btnNext').onclick = () => act('nextHand', { repeat:false }, { label: '下一局' });
+$('#btnRepeat').onclick = () => act('nextHand', { repeat:true }, { label: '连庄' });
+
+$('#kindSeg').onclick = (e) => {
+  const b = e.target.closest('button');
+  if(!b) return;
+  if(setKind(b.dataset.kind)){
+    syncYaku();
+    preview();
+  }else{
+    b.classList.remove('deny'); void b.offsetWidth; b.classList.add('deny');
+  }
+};
+
+document.querySelectorAll('.steppers .step').forEach(st => {
+  st.querySelectorAll('button').forEach(b => {
+    b.onclick = () => {
+      const k = st.dataset.k;
+      counters[k] = Math.max(0, counters[k] + (+b.dataset.d));
+      st.querySelector('b').textContent = counters[k];
+      preview();
+    };
+  });
+});
+
+function setYakuMode(mode){
+  yakuMode = mode === 'yakuman' ? 'yakuman' : 'normal';
+  document.querySelectorAll('#yakuTab button').forEach((b) => {
+    const on = b.dataset.yakuTab === yakuMode;
+    b.classList.toggle('on', on);
+    b.setAttribute('aria-selected', on ? 'true' : 'false');
+  });
+  renderChips();
+  syncYaku();
+  updateChipScroll();
+  preview();
+}
+
+$('#yakuTab').onclick = (e) => {
+  const b = e.target.closest('button');
+  if(!b || b.dataset.yakuTab === yakuMode) return;
+  setYakuMode(b.dataset.yakuTab);
+};
+
+/* 发布前的表单快照：撤销「发布和了」时把控制台的选择一并还原，
+   否则撤销后还要重新点一遍役种 / 符数 / 和了方式 */
+let lastPublishForm = null;
+
+function capturePublishForm(){
+  return {
+    picked:[...picked], open:[...pickedOpen], yakuman:[...pickedYakuman],
+    closed:closedHand, counters:{ ...counters }, mode:yakuMode,
+    winner, from, kind, fu:manualFu, winTile
+  };
+}
+
+function restorePublishForm(){
+  const f = lastPublishForm;
+  if(!f) return;
+  /* 发布之后又动过表单就不覆盖当前选择，避免撤销把新选的役种冲掉 */
+  const untouched = !picked.size && !pickedYakuman.size && closedHand && yakuMode === 'normal'
+    && !counters.dora && !counters.ura && !counters.aka && !counters.adj;
+  if(!untouched) return;
+  picked.clear(); f.picked.forEach((n) => picked.add(n));
+  pickedOpen.clear(); f.open.forEach((n) => pickedOpen.add(n));
+  pickedYakuman.clear(); f.yakuman.forEach((n) => pickedYakuman.add(n));
+  Object.assign(counters, f.counters);
+  closedHand = f.closed;
+  winner = f.winner; from = f.from; kind = f.kind;
+  manualFu = f.fu;
+  winTile = f.winTile;
+  tileMode = winTile ? 'win' : 'dora';
+  document.querySelectorAll('#tileModeSeg button').forEach((x) => x.classList.toggle('on', x.dataset.mode === tileMode));
+  updateClosedBtn();
+  setYakuMode(f.mode);
+  render();
+  refreshTileGrid();
+  preview();
+}
+
+$('#btnPublish').onclick = async () => {
+  const han = hanTotal();
+  const fu = currentFu();
+  const ym = yakuMode === 'yakuman';
+  const mult = ym ? yakumanMult() : 1;
+  const yaku = ym
+    ? [...pickedYakuman].map(n => ({ name:n, han: 0 }))
+    : [...picked].map(n => ({ name:n, han: hanOf(n) }));
+  const extra = [];
+  if(counters.dora) extra.push({ name:'宝牌', han:counters.dora });
+  if(counters.ura) extra.push({ name:'里宝牌', han:counters.ura });
+  if(counters.aka) extra.push({ name:'赤宝牌', han:counters.aka });
+  if(counters.adj) extra.push({ name:'其他', han:counters.adj });
+
+  lastPublishForm = capturePublishForm();
+  await act('win', {
+    winner, from, isTsumo: kind === 'tsumo',
+    han: ym ? 13 * mult : han,
+    fu: ym ? 30 : fu,
+    yaku: ym ? yaku : [...yaku, ...extra],
+    yakuman: ym, yakumanMultiplier: mult,
+    winTile
+  });
+  winTile = null;
+  tileMode = 'dora';
+  document.querySelectorAll('#tileModeSeg button').forEach(x => x.classList.toggle('on', x.dataset.mode === 'dora'));
+  refreshTileGrid();
+
+  picked.clear();
+  pickedOpen.clear();
+  pickedYakuman.clear();
+  closedHand = true;
+  updateClosedBtn();
+  setYakuMode('normal');
+  counters.dora = counters.ura = counters.aka = counters.adj = 0;
+};
+
+$('#btnDraw').onclick = async () => {
+  const tenpai = [...document.querySelectorAll('#drawWhos button')].map(b => b.classList.contains('on'));
+  await act('draw', { tenpai });
+  document.querySelectorAll('#drawWhos button').forEach(b => b.classList.remove('on'));
+};
+
+/* 撤销：一个撤销点 = 一次完整操作，回执里带上被撤销操作的名称 */
+async function undoOnce(){
+  const r = await act('undo');
+  const note = String((r && r.note) || '');
+  if(note === 'nothing to undo'){ toast('没有可撤销的操作', 'warn'); return; }
+  if(!note.startsWith('undone:')) return;
+  const label = note.slice('undone:'.length);
+  toast(label ? `已撤销：${label}` : '已撤销上一步');
+  if(label === '发布和了') restorePublishForm();
+}
+
+$('#btnUndo').onclick = () => undoOnce();
+$('#btnClear').onclick = () => act('clearResult');
+
+/* ---------- 结算自动清屏 ----------
+ * 服务端在发布和了 / 流局后按 state.autoClear 计时到点清掉 result；
+ * 这里只负责改时长，并把剩余秒数标在「清屏」按钮里，让主播知道还剩多久。 */
+$('#autoClearSel').onchange = (e) => act('autoClear', { ms: +e.target.value });
+
+function syncAutoClear(){
+  const sel = $('#autoClearSel');
+  if(!sel || document.activeElement === sel) return;
+  const ms = String(Number(state && state.autoClear) || 0);
+  if(sel.value === ms) return;
+  /* 状态里是自定义秒数时补一个选项，避免下拉框被清空 */
+  if(![...sel.options].some((o) => o.value === ms)){
+    const o = document.createElement('option');
+    o.value = ms;
+    o.textContent = Math.round(Number(ms) / 1000) + ' 秒';
+    sel.appendChild(o);
+  }
+  sel.value = ms;
+}
+
+function tickClearCd(){
+  const el = $('#clearCd');
+  if(!el) return;
+  const ms = Number(state && state.autoClear) || 0;
+  if(!state || !state.result || ms <= 0){ el.textContent = ''; el.title = ''; return; }
+  const left = Math.ceil((Number(state.resultStamp) + ms - Date.now()) / 1000);
+  el.textContent = left > 0 ? left + 's' : '';
+  el.title = left > 0 ? `${left} 秒后自动清屏` : '';
+}
+setInterval(tickClearCd, 250);
+$('#btnReset').onclick = async () => {
+  const ok = await uiConfirm(
+    '选手姓名、队伍、头像、队色将全部清空，局面回到东1局、本场0、供托0、无宝牌，四家各 25,000 点。\n\n重置算一次完整操作，可用撤销恢复。',
+    { title: '重置全场？', okText: '确认重置', danger: true }
+  );
+  if(!ok) return;
+  await act('reset');
+  toast('已重置为空白状态');
+};
+
+window.addEventListener('keydown', (e) => {
+  if((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z'){ e.preventDefault(); undoOnce(); }
+});
+
+/* ---------- 选手库 ---------- */
+let roster = { players: [], lineups: [] };
+
+function rosterPost(path, body){
+  return fetch('/api/roster/' + path, {
+    method:'POST', headers: API_HEADERS, body: JSON.stringify(body)
+  }).then(r => r.json());
+}
+
+/* ---------- 场况预设 ---------- */
+let presets = [];
+const WIND_CN = { E: '东', S: '南' };
+
+function presetLabel(p){
+  return `${WIND_CN[p.roundWind] || '东'}${p.roundNum}局 · 本${p.honba} 供${p.kyoutaku}`;
+}
+
+function renderPresets(){
+  const sel = $('#presetSel');
+  if(!sel) return;
+  sel.innerHTML = '<option value="">场况预设</option>' + presets.map((p) =>
+    `<option value="${esc(p.id)}">${esc(p.name)}｜${WIND_CN[p.roundWind] || '东'}${p.roundNum}</option>`).join('');
+  const list = $('#rosterPresets');
+  if(!list) return;
+  list.innerHTML = presets.length
+    ? presets.map((p) => `
+      <div class="m-item">
+        <div class="m-info"><b>${esc(p.name)}</b><span>${esc(presetLabel(p))} · 亲家 ${p.dealerIndex + 1} 号位</span></div>
+        <div class="m-acts">
+          <button class="mini" data-applypreset="${esc(p.id)}">套用</button>
+          <button class="mini" data-delpreset="${esc(p.id)}">删</button>
+        </div>
+      </div>`).join('')
+    : '<div class="m-empty">还没有场况预设，在「局面」卡右上角点「存」</div>';
+}
+
+async function reloadPresets(){
+  try{
+    const r = await fetch('/api/roster').then((x) => x.json());
+    presets = Array.isArray(r.presets) ? r.presets : [];
+    renderPresets();
+  }catch(e){ /* 忽略 */ }
+}
+
+async function applyPreset(id){
+  if(!id) return;
+  await act('applyPreset', { id });
+  render();
+}
+
+async function savePreset(){
+  const d = `${WIND_CN[state.roundWind] || '东'}${state.roundNum}局 本${state.honba} 供${state.kyoutaku}`;
+  const name = await uiPrompt('给这套场况起个名字，之后可在下拉里直接套用。', d, {
+    title: '保存场况预设', okText: '保存'
+  });
+  if(name === null) return;
+  const r = await rosterPost('save-preset', {
+    name: name.trim() || d,
+    roundWind: state.roundWind,
+    roundNum: state.roundNum,
+    honba: state.honba,
+    kyoutaku: state.kyoutaku,
+    dealerIndex: state.dealerIndex
+  });
+  if(!r.ok){ toast('保存失败：' + (r.error || '未知错误'), 'err'); return; }
+  roster = r.roster;
+  presets = r.roster.presets || [];
+  renderPresets();
+  renderRoster();
+}
+
+$('#presetSel').onchange = (e) => {
+  const id = e.target.value;
+  e.target.value = '';
+  applyPreset(id);
+};
+$('#btnPresetSave').onclick = savePreset;
+
+function rosterAva(rec){
+  const initial = esc((rec.name || '?').replace(/\s/g, '').slice(0, 1));
+  const bg = /^#[0-9a-fA-F]{6}$/.test(String(rec.color || '')) ? String(rec.color) : '#2a313c';
+  const ring = `background:${bg};box-shadow:0 0 0 2px ${bg};`;
+  const avatar = /^\/uploads\/[A-Za-z0-9][A-Za-z0-9._-]*$/.test(String(rec.avatar || '')) ? String(rec.avatar) : '';
+  return avatar
+    ? `<div class="m-ava" style="${ring}"><img src="${esc(avatar)}" alt=""></div>`
+    : `<div class="m-ava" style="${ring}"><span>${initial}</span></div>`;
+}
+
+function renderCurSeats(){
+  if(!state) return;
+  const host = $('#curSeats');
+  if(!host) return;
+  host.innerHTML = state.players.map((p, i) => `
+    <div class="m-item">
+      ${rosterAva(p)}
+      <div class="m-info">
+        <b>${esc(p.name || '（未命名）')}<span class="mid">#${esc(shortId(p.id))}</span></b>
+        <span>${esc(p.team || '无队伍')}</span>
+      </div>
+      <button class="mini" data-save="${i}">存入库</button>
+    </div>`).join('');
+}
+
+function renderRoster(){
+  if(!state) return;
+  renderCurSeats();
+
+  $('#rpCount').textContent = roster.players.length ? `（${roster.players.length}）` : '（空）';
+  $('#rosterPlayers').innerHTML = roster.players.length
+    ? roster.players.map((r) => `
+      <div class="m-item">
+        ${rosterAva(r)}
+        <div class="m-info">
+          <b>${esc(r.name || '未命名')}<span class="mid">#${esc(shortId(r.id))}</span></b>
+          <span>${esc(r.team || '无队伍')}</span>
+        </div>
+        <div class="m-acts">
+          ${[0, 1, 2, 3].map((i) => `<button class="seatbtn" data-apply="${esc(r.id)}" data-seat="${i}" title="换到座位 ${i + 1}">${i + 1}</button>`).join('')}
+          <button class="mini" data-delplayer="${esc(r.id)}">删</button>
+        </div>
+      </div>`).join('')
+    : '<div class="m-empty">还没有保存的选手，点上面「当前四家」里的「存入库」</div>';
+
+  $('#rosterLineups').innerHTML = roster.lineups.length
+    ? roster.lineups.map((l) => {
+        const names = (l.ids || []).map((id) => {
+          const p = roster.players.find((x) => x.id === id);
+          return p ? p.name : '空';
+        }).join(' / ');
+        return `<div class="m-item">
+          <div class="m-info"><b>${esc(l.name)}</b><span>${esc(names)}</span></div>
+          <div class="m-acts">
+            <button class="mini" data-applylineup="${esc(l.id)}">换上</button>
+            <button class="mini" data-dellineup="${esc(l.id)}">删</button>
+          </div>
+        </div>`;
+      }).join('')
+    : '<div class="m-empty">还没有阵容</div>';
+}
+
+async function openRoster(){
+  roster = await fetch('/api/roster').then((r) => r.json());
+  presets = Array.isArray(roster.presets) ? roster.presets : [];
+  renderRoster();
+  renderPresets();
+  $('#rosterModal').hidden = false;
+}
+function closeRoster(){ $('#rosterModal').hidden = true; }
+
+function shortId(id){
+  return id ? String(id).slice(-4).toUpperCase() : '????';
+}
+
+async function saveSeat(i, btn){
+  const p = state.players[i];
+  if(!p.name.trim()){
+    toast('请先填写选手名，再存入选手库', 'warn');
+    return;
+  }
+  const exist = roster.players.find((x) => x.id === p.id);
+  if(exist){
+    const ok = await uiConfirm(
+      `选手库中已存在同一 ID 的记录：\n\n` +
+      `  #${shortId(p.id)}  ${exist.name || '未命名'} ／ ${exist.team || '无队伍'}\n\n` +
+      `覆盖后会以当前座位上的资料为准。`,
+      { title: '该选手已在库中', okText: '覆盖', cancelText: '取消' }
+    );
+    if(!ok){
+      tipAt(btn, '已取消保存', 'warn');
+      return;
+    }
+  }
+  const r = await rosterPost('save-player', {
+    id: p.id,
+    name: p.name, team: p.team, avatar: p.avatar, color: p.color
+  });
+  if(!r.ok){ toast('保存失败：' + (r.error || '未知错误'), 'err'); return; }
+  roster = r.roster;
+  tipAt(btn, exist ? `已覆盖 #${shortId(p.id)}` : `已存入选手库 #${shortId(p.id)}`);
+  renderRoster();
+}
+
+async function applySeat(i, rec){
+  const arr = state.players.map((p, k) =>
+    (k === i
+      ? { ...p, id: rec.id, name: rec.name, team: rec.team, color: rec.color || null }
+      : p));
+  /* 资料 + 头像两条请求算一次操作：撤销一步就回到换人之前 */
+  await grouped(async () => {
+    await act('init', { players: arr });
+    await act('setAvatar', { index: i, url: rec.avatar || null });
+  }, '更换选手');
+}
+
+async function applyPlayerToSeat(id, seat, btn){
+  const rec = roster.players.find((x) => x.id === id);
+  if(!rec) return;
+  await applySeat(seat, rec);
+  tipAt(btn, `已把「${rec.name || '未命名'}」换到 ${seat + 1} 号位`);
+}
+
+async function applyLineup(id, btn){
+  const l = roster.lineups.find((x) => x.id === id);
+  if(!l) return;
+  /* 四家一起套用 = 一次操作（最多 8 条请求），只留一个撤销点 */
+  await grouped(async () => {
+    for(let i = 0; i < 4; i++){
+      const rec = roster.players.find((x) => x.id === l.ids[i]);
+      if(rec) await applySeat(i, rec);
+    }
+  }, '套用阵容');
+  tipAt(btn, `阵容「${l.name}」已套用`);
+}
+
+async function saveLineup(){
+  const name = $('#lineupName').value.trim();
+  const ids = state.players.map((p) => {
+    const r = roster.players.find((x) => x.name === p.name && x.team === p.team);
+    return r ? r.id : null;
+  });
+  if(ids.every((x) => !x)){ toast('当前四家都还没存入库，先点「存入库」', 'warn'); return; }
+  const r = await rosterPost('save-lineup', { name, ids });
+  if(!r.ok){ toast('保存失败：' + (r.error || '未知错误'), 'err'); return; }
+  roster = r.roster;
+  $('#lineupName').value = '';
+  renderRoster();
+}
+
+$('#btnRoster').onclick = openRoster;
+reloadPresets();
+$('#rosterClose').onclick = closeRoster;
+$('#saveLineup').onclick = saveLineup;
+
+$('#rosterModal').addEventListener('click', async (e) => {
+  if(e.target.id === 'rosterModal'){ closeRoster(); return; }
+  const b = e.target.closest('button');
+  if(!b) return;
+  if(b.dataset.save !== undefined){ await saveSeat(+b.dataset.save, b); return; }
+  if(b.dataset.apply){ await applyPlayerToSeat(b.dataset.apply, +b.dataset.seat, b); return; }
+  if(b.dataset.delplayer){
+    const who = roster.players.find((x) => x.id === b.dataset.delplayer);
+    const okDel = await uiConfirm(
+      `将从选手库移除「${who ? who.name || '未命名' : '该选手'}」，阵容里对应的位置会变成空位。`,
+      { title: '删除选手？', okText: '删除', danger: true }
+    );
+    if(!okDel) return;
+    const r = await rosterPost('delete-player', { id: b.dataset.delplayer });
+    if(r.ok){
+      roster = r.roster;
+      tipAt(b, '已从选手库移除', 'warn');
+      renderRoster();
+    }
+    return;
+  }
+  if(b.dataset.applypreset){
+    const pre = presets.find((x) => x.id === b.dataset.applypreset);
+    await applyPreset(b.dataset.applypreset);
+    tipAt(b, `场况已切到「${pre ? pre.name : ''}」`);
+    return;
+  }
+  if(b.dataset.delpreset){
+    const gp = presets.find((x) => x.id === b.dataset.delpreset);
+    const okDelG = await uiConfirm(
+      `将删除场况预设「${gp ? gp.name : '该预设'}」。`,
+      { title: '删除预设？', okText: '删除', danger: true }
+    );
+    if(!okDelG) return;
+    const r = await rosterPost('delete-preset', { id: b.dataset.delpreset });
+    if(r.ok){
+      roster = r.roster;
+      presets = r.roster.presets || [];
+      tipAt(b, '预设已删除', 'warn');
+      renderPresets();
+    }
+    return;
+  }
+  if(b.dataset.applylineup){ await applyLineup(b.dataset.applylineup, b); return; }
+  if(b.dataset.dellineup){
+    const ln = roster.lineups.find((x) => x.id === b.dataset.dellineup);
+    const okDelL = await uiConfirm(
+      `将删除阵容「${ln ? ln.name : '该阵容'}」。`,
+      { title: '删除阵容？', okText: '删除', danger: true }
+    );
+    if(!okDelL) return;
+    const r = await rosterPost('delete-lineup', { id: b.dataset.dellineup });
+    if(r.ok){
+      roster = r.roster;
+      tipAt(b, '阵容已删除', 'warn');
+      renderRoster();
+    }
+  }
+});
+
+/* ---------- 紧凑模式分页 ---------- */
+document.body.dataset.tab = 'players';
+document.getElementById('tabs').addEventListener('click', (e) => {
+  const b = e.target.closest('button');
+  if(!b) return;
+  document.body.dataset.tab = b.dataset.tab;
+  document.querySelectorAll('#tabs button').forEach(x => x.classList.toggle('on', x === b));
+  const m = document.querySelector('main');
+  if(m) m.scrollTop = 0;
+  requestAnimationFrame(relayoutWaitRows);
+});
+
+/* ---------- 明暗主题切换 ---------- */
+(function(){
+  const btn = document.getElementById('btnTheme');
+  if(!btn) return;
+  const root = document.documentElement;
+  btn.addEventListener('click', () => {
+    const next = root.dataset.theme === 'light' ? 'dark' : 'light';
+    root.dataset.theme = next;
+    try{ localStorage.setItem('zhibo-theme', next); }catch(e){}
+  });
+})();
+</script>
+</body>
+</html>

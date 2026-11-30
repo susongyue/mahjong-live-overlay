@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: 使用说明
+    url: https://github.com/susongyue/mahjong-live-overlay/blob/main/docs/USAGE.md
+    about: 开播流程、易错点与已知边界
+  - name: 私密报告安全问题
+    url: https://github.com/susongyue/mahjong-live-overlay/security/advisories/new
+    about: 请不要在公开 Issue 中披露未修复漏洞

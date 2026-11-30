@@ -1,0 +1,605 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>圆形绿幕遮罩</title>
+<style>
+  :root{
+    --w: 360px;
+    --h: 360px;
+    --green: #00ff00;
+    --ink: #1b2029;
+    --muted: #66707e;
+    --line: #e5e9f0;
+    --line-2: #eef1f6;
+    --accent: #3b6ef6;
+    --page: #f6f7fa;
+  }
+  *{ box-sizing: border-box; }
+  html, body{ margin: 0; }
+  body{
+    background: var(--page);
+    color: var(--ink);
+    font: 14px/1.6 system-ui, -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+    -webkit-font-smoothing: antialiased;
+  }
+
+  .wrap{
+    max-width: 1060px;
+    margin: 0 auto;
+    padding: 32px 24px 48px;
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) 308px;
+    gap: 20px;
+    align-items: start;
+  }
+  @media (max-width: 900px){
+    .wrap{ grid-template-columns: 1fr; }
+  }
+
+  .card{
+    background: #fff;
+    border: 1px solid var(--line);
+    border-radius: 16px;
+    box-shadow: 0 1px 2px rgba(16,24,40,.04), 0 8px 24px -18px rgba(16,24,40,.18);
+  }
+
+  .stage-card{ padding: 18px; }
+  .stage{
+    display: grid;
+    place-items: center;
+    min-height: 420px;
+    padding: 32px 24px;
+    border: 1px solid var(--line-2);
+    border-radius: 12px;
+    overflow: hidden;
+    background: #f4f6f9;
+  }
+
+  .scene{ perspective: 1400px; }
+
+  .flipper{
+    position: relative;
+    width: var(--w);
+    height: var(--h);
+    transform-style: preserve-3d;
+    transition: transform .9s cubic-bezier(.45,.05,.25,1);
+    will-change: transform;
+  }
+  .flipper.is-back{ transform: rotateY(180deg); }
+
+  .face{
+    position: absolute;
+    inset: 0;
+    overflow: hidden;
+    border-radius: 12px;
+    backface-visibility: hidden;
+    -webkit-backface-visibility: hidden;
+    box-shadow: 0 12px 36px -22px rgba(16,24,40,.55);
+  }
+  .face.back{ transform: rotateY(180deg); }
+
+  .checker{
+    position: absolute;
+    inset: 0;
+    background-color: #f4f6f9;
+    background-image: conic-gradient(#dde3ec 25%, #f4f6f9 0 50%, #dde3ec 0 75%, #f4f6f9 0);
+    background-size: 20px 20px;
+  }
+
+  .face canvas{
+    position: absolute;
+    inset: 0;
+    display: block;
+    width: 100%;
+    height: 100%;
+  }
+
+  .guide{
+    position: absolute;
+    inset: 0;
+    pointer-events: none;
+    opacity: 0;
+    transition: opacity .18s ease;
+  }
+  .guide.on{ opacity: 1; }
+
+  .panel{ position: sticky; top: 24px; padding: 20px 18px; }
+  .ctl{ margin-bottom: 18px; }
+  .ctl:last-child{ margin-bottom: 0; }
+  .ctl .head{
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    margin-bottom: 8px;
+    font-size: 13px;
+    font-weight: 500;
+  }
+  .ctl output{ color: var(--accent); font-weight: 600; font-variant-numeric: tabular-nums; }
+
+  input[type=range]{
+    width: 100%;
+    -webkit-appearance: none;
+    appearance: none;
+    height: 4px;
+    border-radius: 4px;
+    background: #e2e7f0;
+    outline: none;
+  }
+  input[type=range]::-webkit-slider-thumb{
+    -webkit-appearance: none;
+    width: 15px; height: 15px;
+    border-radius: 50%;
+    background: var(--accent);
+    border: 3px solid #fff;
+    box-shadow: 0 0 0 1px var(--accent);
+    cursor: pointer;
+  }
+  input[type=range]::-moz-range-thumb{
+    width: 15px; height: 15px;
+    border-radius: 50%;
+    background: var(--accent);
+    border: 3px solid #fff;
+    box-shadow: 0 0 0 1px var(--accent);
+    cursor: pointer;
+  }
+
+  .chips{ display: flex; gap: 8px; flex-wrap: wrap; }
+  .chip{
+    flex: 1 1 auto;
+    min-width: 62px;
+    padding: 8px 10px;
+    text-align: center;
+    font-size: 12.5px;
+    color: var(--muted);
+    background: #fff;
+    border: 1px solid var(--line);
+    border-radius: 9px;
+    cursor: pointer;
+    user-select: none;
+    transition: all .15s ease;
+  }
+  .chip:hover{ border-color: #c9d3e6; color: var(--ink); }
+  .chip.on{ background: #f2f6ff; border-color: var(--accent); color: var(--accent); font-weight: 600; }
+
+  .row{ display: flex; gap: 10px; align-items: center; }
+  #presets .chip{ flex: 1 1 0; min-width: 0; padding: 8px 4px; }
+  .row + .row{ margin-top: 8px; }
+  .row .label{ font-size: 12.5px; color: var(--muted); }
+
+  input[type=color]{
+    width: 32px; height: 32px;
+    padding: 2px;
+    border: 1px solid var(--line);
+    border-radius: 8px;
+    background: #fff;
+    cursor: pointer;
+  }
+
+  input[type=number]{
+    flex: 1;
+    width: 100%;
+    height: 34px;
+    padding: 0 10px;
+    font: inherit;
+    font-size: 13px;
+    color: var(--ink);
+    background: #fff;
+    border: 1px solid var(--line);
+    border-radius: 8px;
+    outline: none;
+  }
+  input[type=number]:focus{ border-color: var(--accent); }
+
+  .btn{
+    width: 100%;
+    height: 36px;
+    margin-top: 10px;
+    font: inherit;
+    font-size: 13.5px;
+    font-weight: 600;
+    color: #fff;
+    background: var(--accent);
+    border: 1px solid var(--accent);
+    border-radius: 9px;
+    cursor: pointer;
+  }
+  .btn:active{ transform: translateY(1px); }
+
+  .switch{ display: flex; align-items: center; gap: 10px; font-size: 13px; color: var(--ink); cursor: pointer; user-select: none; }
+  .switch input{ display: none; }
+  .track{
+    flex: none;
+    width: 34px; height: 19px;
+    border-radius: 19px;
+    background: #dfe5ef;
+    position: relative;
+    transition: background .18s ease;
+  }
+  .track::after{
+    content: "";
+    position: absolute;
+    top: 2px; left: 2px;
+    width: 15px; height: 15px;
+    border-radius: 50%;
+    background: #fff;
+    box-shadow: 0 1px 3px rgba(0,0,0,.22);
+    transition: transform .18s ease;
+  }
+  .switch input:checked + .track{ background: var(--accent); }
+  .switch input:checked + .track::after{ transform: translateX(15px); }
+</style>
+</head>
+<body>
+
+<div class="wrap">
+  <section class="card stage-card">
+    <div class="stage">
+      <div class="scene">
+        <div class="flipper" id="flipper">
+          <div class="face front">
+            <div class="checker"></div>
+            <canvas id="cvOuter"></canvas>
+            <svg class="guide" viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true">
+              <rect class="g-frame" x="0" y="0" width="100" height="100" fill="none" stroke="#3b6ef6"
+                    stroke-opacity=".45" stroke-dasharray="3 3" vector-effect="non-scaling-stroke"/>
+              <circle class="g-circle" cx="50" cy="50" r="50" fill="none" stroke="#3b6ef6"
+                      stroke-opacity=".95" vector-effect="non-scaling-stroke"/>
+              <rect class="g-round" x="0" y="0" width="100" height="100" rx="12" fill="none" stroke="#3b6ef6"
+                    stroke-opacity=".95" vector-effect="non-scaling-stroke"/>
+            </svg>
+          </div>
+          <div class="face back">
+            <div class="checker"></div>
+            <canvas id="cvInner"></canvas>
+            <svg class="guide" viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true">
+              <rect class="g-frame" x="0" y="0" width="100" height="100" fill="none" stroke="#3b6ef6"
+                    stroke-opacity=".45" stroke-dasharray="3 3" vector-effect="non-scaling-stroke"/>
+              <circle class="g-circle" cx="50" cy="50" r="50" fill="none" stroke="#3b6ef6"
+                      stroke-opacity=".95" vector-effect="non-scaling-stroke"/>
+              <rect class="g-round" x="0" y="0" width="100" height="100" rx="12" fill="none" stroke="#3b6ef6"
+                    stroke-opacity=".95" vector-effect="non-scaling-stroke"/>
+            </svg>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <aside class="card panel">
+    <div class="ctl">
+      <div class="head">显示模式</div>
+      <div class="chips" id="modes">
+        <div class="chip on" data-mode="outer">圆外绿幕</div>
+        <div class="chip" data-mode="inner">圆内绿幕</div>
+      </div>
+    </div>
+
+    <div class="ctl">
+      <div class="head">输出尺寸 <output id="sizeOut">1080 × 1080</output></div>
+      <div class="row">
+        <input type="number" id="w" min="16" max="4096" step="1" value="1080" aria-label="宽">
+        <span class="label">×</span>
+        <input type="number" id="h" min="16" max="4096" step="1" value="1080" aria-label="高">
+      </div>
+      <div class="chips" id="presets" style="margin-top:8px">
+        <div class="chip" data-w="1080" data-h="1080">1080²</div>
+        <div class="chip" data-w="540" data-h="1080">540×1080</div>
+        <div class="chip" data-w="1080" data-h="540">1080×540</div>
+        <div class="chip" data-w="1920" data-h="1080">1920×1080</div>
+      </div>
+    </div>
+
+    <div class="ctl">
+      <div class="head">镂空形状</div>
+      <div class="chips" id="shapes">
+        <div class="chip on" data-shape="circle">圆形</div>
+        <div class="chip" data-shape="roundRect">圆角矩形</div>
+      </div>
+    </div>
+
+    <div class="ctl" id="radiusCtl" hidden>
+      <label class="head" for="radius">圆角半径 <output id="radiusOut">48 px</output></label>
+      <input type="range" id="radius" min="0" max="540" step="2" value="48">
+    </div>
+
+    <div class="ctl">
+      <div class="head">绿幕键色</div>
+      <div class="chips" id="greens">
+        <div class="chip on" data-green="#00ff00">纯绿 #00FF00</div>
+        <div class="chip" data-green="#00b140">广播绿 #00B140</div>
+      </div>
+      <div class="row">
+        <input type="color" id="pick" value="#00ff00">
+        <span class="label">自定义键色</span>
+      </div>
+    </div>
+
+    <div class="ctl">
+      <label class="head" for="feather">边缘羽化 <output id="featherOut">0 px</output></label>
+      <input type="range" id="feather" min="0" max="3" step="0.5" value="0">
+    </div>
+
+    <div class="ctl">
+      <label class="switch">
+        <input type="checkbox" id="auto">
+        <span class="track"></span>
+        <span>自动翻转</span>
+      </label>
+    </div>
+
+    <div class="ctl">
+      <label class="switch">
+        <input type="checkbox" id="guideTgl">
+        <span class="track"></span>
+        <span>辅助线</span>
+      </label>
+    </div>
+
+    <div class="ctl">
+      <button class="btn" id="export">导出 1080 × 1080 PNG</button>
+    </div>
+  </aside>
+</div>
+
+<script>
+const flipper = document.getElementById('flipper');
+const cvOuter = document.getElementById('cvOuter');
+const cvInner = document.getElementById('cvInner');
+const modesEl = document.getElementById('modes');
+const shapesEl = document.getElementById('shapes');
+const greensEl = document.getElementById('greens');
+const wEl = document.getElementById('w');
+const hEl = document.getElementById('h');
+const sizeOut = document.getElementById('sizeOut');
+const presetsEl = document.getElementById('presets');
+const exportBtn = document.getElementById('export');
+const radiusEl = document.getElementById('radius');
+const radiusOut = document.getElementById('radiusOut');
+const radiusCtl = document.getElementById('radiusCtl');
+const featherEl = document.getElementById('feather');
+const featherOut = document.getElementById('featherOut');
+const pickEl = document.getElementById('pick');
+const autoEl = document.getElementById('auto');
+const guideEl = document.getElementById('guideTgl');
+
+const state = {
+  mode: 'outer',
+  w: 1080,
+  h: 1080,
+  shape: 'circle',
+  radius: 48,
+  green: '#00ff00',
+  feather: 0,
+  auto: false,
+  guide: false
+};
+
+const PREVIEW_MAX = 1024;
+const DISPLAY_MAX = 400;
+let timer = null;
+
+function draw(canvas, mode, o) {
+  const W = Math.max(2, Math.round(o.w / 2) * 2);
+  const H = Math.max(2, Math.round(o.h / 2) * 2);
+  const k = W / o.baseW;
+  canvas.width = W;
+  canvas.height = H;
+  const ctx = canvas.getContext('2d');
+  ctx.clearRect(0, 0, W, H);
+  ctx.fillStyle = o.green;
+
+  if (mode === 'outer') {
+    ctx.fillRect(0, 0, W, H);
+    ctx.globalCompositeOperation = 'destination-out';
+  }
+
+  ctx.beginPath();
+  if (o.shape === 'circle') {
+    ctx.arc(W / 2, H / 2, Math.min(W, H) / 2, 0, Math.PI * 2);
+  } else if (ctx.roundRect) {
+    ctx.roundRect(0, 0, W, H, Math.min(o.radius * k, Math.min(W, H) / 2));
+  } else {
+    ctx.rect(0, 0, W, H);
+  }
+  ctx.closePath();
+  if (o.feather > 0) ctx.filter = 'blur(' + (o.feather * k) + 'px)';
+  ctx.fill();
+  ctx.filter = 'none';
+  ctx.globalCompositeOperation = 'source-over';
+}
+
+function geometry(w, h) {
+  return {
+    w: w,
+    h: h,
+    baseW: state.w,
+    shape: state.shape,
+    radius: state.radius,
+    green: state.green,
+    feather: state.feather
+  };
+}
+
+function render() {
+  const k = Math.min(1, PREVIEW_MAX / Math.max(state.w, state.h));
+  draw(cvOuter, 'outer', geometry(Math.round(state.w * k), Math.round(state.h * k)));
+  draw(cvInner, 'inner', geometry(Math.round(state.w * k), Math.round(state.h * k)));
+
+  const s = Math.min(1, DISPLAY_MAX / Math.max(state.w, state.h));
+  document.documentElement.style.setProperty('--w', Math.round(state.w * s) + 'px');
+  document.documentElement.style.setProperty('--h', Math.round(state.h * s) + 'px');
+
+  sizeOut.textContent = state.w + ' × ' + state.h;
+  exportBtn.textContent = '导出 ' + state.w + ' × ' + state.h + ' PNG';
+
+  const R = Math.floor(Math.min(state.w, state.h) / 2);
+  radiusEl.max = R;
+  if (state.radius > R) {
+    state.radius = R;
+    radiusEl.value = R;
+    radiusOut.textContent = R + ' px';
+  }
+
+  const cx = state.w / 2;
+  const cy = state.h / 2;
+  document.querySelectorAll('.guide').forEach(function (svg) {
+    svg.setAttribute('viewBox', '0 0 ' + state.w + ' ' + state.h);
+  });
+  document.querySelectorAll('.g-frame').forEach(function (el) {
+    el.setAttribute('x', 0.5);
+    el.setAttribute('y', 0.5);
+    el.setAttribute('width', Math.max(1, state.w - 1));
+    el.setAttribute('height', Math.max(1, state.h - 1));
+  });
+  document.querySelectorAll('.g-circle').forEach(function (el) {
+    el.style.display = state.shape === 'circle' ? '' : 'none';
+    el.setAttribute('cx', cx);
+    el.setAttribute('cy', cy);
+    el.setAttribute('r', Math.max(0, Math.min(cx, cy) - 0.5));
+  });
+  document.querySelectorAll('.g-round').forEach(function (el) {
+    el.style.display = state.shape === 'roundRect' ? '' : 'none';
+    el.setAttribute('x', 0.5);
+    el.setAttribute('y', 0.5);
+    el.setAttribute('width', Math.max(1, state.w - 1));
+    el.setAttribute('height', Math.max(1, state.h - 1));
+    el.setAttribute('rx', Math.min(state.radius, R));
+  });
+
+  Array.prototype.forEach.call(presetsEl.children, function (c) {
+    c.classList.toggle('on', +c.dataset.w === state.w && +c.dataset.h === state.h);
+  });
+}
+
+function setMode(mode, animate) {
+  state.mode = mode;
+  flipper.style.transition = animate ? '' : 'none';
+  flipper.classList.toggle('is-back', mode === 'inner');
+  if (!animate) void flipper.offsetWidth;
+  Array.prototype.forEach.call(modesEl.children, function (b) {
+    b.classList.toggle('on', b.dataset.mode === mode);
+  });
+}
+
+function setAuto(on) {
+  state.auto = on;
+  clearInterval(timer);
+  if (on) {
+    timer = setInterval(function () {
+      setMode(state.mode === 'outer' ? 'inner' : 'outer', true);
+    }, 2600);
+  }
+}
+
+modesEl.addEventListener('click', function (e) {
+  const chip = e.target.closest('.chip');
+  if (!chip || chip.dataset.mode === state.mode) return;
+  autoEl.checked = false;
+  setAuto(false);
+  setMode(chip.dataset.mode, true);
+});
+
+function applySize(wv, hv, write) {
+  wv = Math.round(wv);
+  hv = Math.round(hv);
+  if (!isFinite(wv)) wv = 1080;
+  if (!isFinite(hv)) hv = 1080;
+  state.w = Math.max(16, Math.min(4096, wv));
+  state.h = Math.max(16, Math.min(4096, hv));
+  if (write) {
+    wEl.value = state.w;
+    hEl.value = state.h;
+  }
+  render();
+}
+
+function bindDim(el, key) {
+  el.addEventListener('input', function (e) {
+    const v = parseInt(e.target.value, 10);
+    if (isNaN(v) || v < 16 || v > 4096) return;
+    state[key] = v;
+    render();
+  });
+  el.addEventListener('change', function (e) {
+    const v = parseInt(e.target.value, 10);
+    applySize(key === 'w' ? v : state.w, key === 'h' ? v : state.h, true);
+  });
+}
+
+bindDim(wEl, 'w');
+bindDim(hEl, 'h');
+
+presetsEl.addEventListener('click', function (e) {
+  const chip = e.target.closest('.chip');
+  if (!chip) return;
+  applySize(+chip.dataset.w, +chip.dataset.h, true);
+});
+
+shapesEl.addEventListener('click', function (e) {
+  const chip = e.target.closest('.chip');
+  if (!chip) return;
+  Array.prototype.forEach.call(shapesEl.children, function (c) { c.classList.remove('on'); });
+  chip.classList.add('on');
+  state.shape = chip.dataset.shape;
+  radiusCtl.hidden = state.shape !== 'roundRect';
+  render();
+});
+
+radiusEl.addEventListener('input', function (e) {
+  state.radius = +e.target.value;
+  radiusOut.textContent = state.radius + ' px';
+  render();
+});
+
+greensEl.addEventListener('click', function (e) {
+  const chip = e.target.closest('.chip');
+  if (!chip) return;
+  Array.prototype.forEach.call(greensEl.children, function (c) { c.classList.remove('on'); });
+  chip.classList.add('on');
+  state.green = chip.dataset.green;
+  pickEl.value = state.green;
+  render();
+});
+
+pickEl.addEventListener('input', function (e) {
+  Array.prototype.forEach.call(greensEl.children, function (c) { c.classList.remove('on'); });
+  state.green = e.target.value;
+  render();
+});
+
+featherEl.addEventListener('input', function (e) {
+  state.feather = +e.target.value;
+  featherOut.textContent = state.feather + ' px';
+  render();
+});
+
+autoEl.addEventListener('change', function (e) {
+  setAuto(e.target.checked);
+});
+
+guideEl.addEventListener('change', function (e) {
+  state.guide = e.target.checked;
+  document.querySelectorAll('.guide').forEach(function (el) {
+    el.classList.toggle('on', state.guide);
+  });
+});
+
+document.getElementById('export').addEventListener('click', function () {
+  const cv = document.createElement('canvas');
+  draw(cv, state.mode, geometry(state.w, state.h));
+  cv.toBlob(function (blob) {
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = (state.mode === 'outer' ? 'green-matte-outer-' : 'green-matte-inner-') + state.w + 'x' + state.h + '.png';
+    a.click();
+    setTimeout(function () { URL.revokeObjectURL(a.href); }, 4000);
+  }, 'image/png');
+});
+
+render();
+setMode('outer', false);
+</script>
+</body>
+</html>
