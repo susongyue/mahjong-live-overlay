@@ -134,15 +134,15 @@
     },
     {
       all: ['三暗刻', '对对和'],
-      any: ['立直', '两立直', '门前清自摸'],
-      why: '门清的对对和 + 三暗刻 = 四组暗刻，即四暗刻（役满），请切到「役满」页签'
+      onlyClosedTsumo: true,
+      why: '门清自摸的对对和有四组暗刻，请按四暗刻（役满）计分'
     }
   ];
 
-  function comboConflict(names) {
+  function comboConflict(names, context = {}) {
     for (const r of COMBO) {
       if (!r.all.every((n) => names.includes(n))) continue;
-      if (r.any && !r.any.some((n) => names.includes(n))) continue;
+      if (r.onlyClosedTsumo && !(context.closedHand && context.isTsumo)) continue;
       return r.why;
     }
     return '';
@@ -380,22 +380,21 @@
 
   /* ---------- 主判定 ---------- */
   const FEAS_CACHE = new Map();
-  function feasible(names, opts) {
-    opts = opts || {};
-    if (!opts.cap) {
-      const ck = names.slice().sort().join('|');
-      if (FEAS_CACHE.has(ck)) return FEAS_CACHE.get(ck);
-      const v = feasibleInner(names, opts);
-      FEAS_CACHE.set(ck, v);
-      return v;
-    }
-    return feasibleInner(names, opts);
+  const FEAS_CACHE_LIMIT = 512;
+  function feasible(names, opts = {}) {
+    if (opts.cap) return feasibleInner(names, opts);
+    const ck = JSON.stringify([names.slice().sort(), Boolean(opts.closedHand && opts.isTsumo)]);
+    if (FEAS_CACHE.has(ck)) return FEAS_CACHE.get(ck);
+    const value = feasibleInner(names, opts);
+    if (FEAS_CACHE.size >= FEAS_CACHE_LIMIT) FEAS_CACHE.delete(FEAS_CACHE.keys().next().value);
+    FEAS_CACHE.set(ck, value);
+    return value;
   }
 
   function feasibleInner(names, opts) {
     const list = names.map(profileOf).filter(Boolean);
     if (list.length < 2) return true;
-    if (timingConflict(names) || comboConflict(names)) return false;
+    if (timingConflict(names) || comboConflict(names, opts)) return false;
 
     for (let i = 0; i < names.length; i++) {
       for (let j = i + 1; j < names.length; j++) {
@@ -505,7 +504,7 @@
     return null;
   }
 
-  global.YakuShape = {
+  const api = {
     feasible: feasible,
     conflictWith: conflictWith,
     timingConflict: timingConflict,
@@ -515,4 +514,6 @@
     profiles: PROFILES,
     hardExclusions: HARD_EXCL
   };
+  if (typeof module === 'object' && module.exports) module.exports = api;
+  else global.YakuShape = api;
 })(typeof window !== 'undefined' ? window : globalThis);

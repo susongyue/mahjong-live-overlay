@@ -24,7 +24,7 @@
   "homepage": "https://github.com/susongyue/mahjong-live-overlay#readme",
   "scripts": {
     "start": "node server.js",
-    "test": "node --test test/security-smoke.test.js"
+    "test": "node --test"
   },
   "engines": {
     "node": ">=18"

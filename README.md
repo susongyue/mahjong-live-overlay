@@ -173,7 +173,7 @@ node server.js
 3. 选手卡片上的「听牌」按钮 → 选牌 → 保存，卡片上方才出现听牌行
 4. 和了时：选胜者 → 自摸/荣和 → 点役种（冲突项自动置灰并说明原因）→ 核对符数与点数 → **发布和了**
 5. 图文层播放和了演出，5 秒后自动清屏；流局点「发布流局」
-6. 进入下一手：**下一局（亲家轮转）** 或 **连庄**；误操作用 `Ctrl+Z`
+6. 发布结算后自动进入下一手；「下一局」和「连庄」用于没有发布结算时手动切换场况。误操作用 `Ctrl+Z`。
 
 逐项的操作细节、易错点与恢复方式见 **[docs/USAGE.md](docs/USAGE.md)**。
 
@@ -184,8 +184,11 @@ node server.js
 | 配置 | 位置 | 默认 | 说明 |
 | --- | --- | --- | --- |
 | `PORT` | 环境变量 | `7788` | 服务端口。`PORT=7799 node server.js`；Windows 命令行 `set PORT=7799 && node server.js` |
-| `HOST` | 环境变量 | `127.0.0.1` | 监听地址。默认仅本机；设为 `0.0.0.0` 才会暴露到局域网，且服务本身不做用户认证 |
-| `ALLOWED_HOSTS` | 环境变量 | 空 | 额外允许的 Host，逗号分隔；反向代理使用自定义域名时填写 |
+| `HOST` | 环境变量 | `127.0.0.1` | 后端监听地址。非回环监听要求配置允许主机，本身不开放控制台 |
+| `ALLOWED_HOSTS` | 环境变量 | 空 | 逗号分隔的主机或 `主机:端口`，用于非本机图文层；只做地址校验，不授予控制台权限 |
+| `PANEL_ORIGIN` | 环境变量 | 空 | 控制台对浏览器公开的唯一 HTTPS 源，如 `https://panel.example.test:8443`；配置后关闭本机直连的控制台免密入口 |
+| `PANEL_PASSWORD` | 环境变量 | 空 | 远程控制台密码，32–128 个 URL 安全字符；登录用户名固定为 `panel` |
+| `TRUSTED_PROXY_IPS` | 环境变量 | `127.0.0.1,::1` | 后端看到的反向代理 TCP 对端地址，逗号分隔的精确 IP，不支持网段或通配符 |
 | `DATA_DIR` | 环境变量 | `./data` | 运行时数据目录，可指向独立磁盘或测试临时目录 |
 | 自动清屏时长 | 控制台右上角「自动清屏」 | `5 秒` | 结算后自动清屏；可选 关 / 3 / 5 / 8 / 10 / 15 秒。存于 `state.autoClear`（毫秒，`0` = 关） |
 | 自动清屏默认值 | `server.js` → `AUTO_CLEAR_MS` | `5000` | 首次启动或状态文件缺该字段时使用 |
@@ -197,7 +200,14 @@ node server.js
 | 图文层参数 | URL 查询串 | — | `?demo=1` 加演示背景；`?static=1` 关闭全部动画（截图 / 低配机用） |
 | 算点口径 | `src/scoring.js` | M 联盟 | 切上 100、满贯截断、上限三倍满；改这里会影响全部结算 |
 
-> `data/` 内的文件由服务运行时写入，**不要在服务运行时手工编辑**，确需修改请先停服。
+> `data/` 内的文件由服务运行时写入，**不要在服务运行时手工编辑**，确需修改请先用 `Ctrl+C` 停服。
+
+### 远程控制台与 HTTPS 代理
+
+- 同机使用不配置任何远程选项。启用远程控制台时，保留后端回环监听（同机代理）；设置 `PANEL_ORIGIN` 为浏览器看到的 HTTPS 源，以及 `PANEL_PASSWORD` 为随机密码。可用 `node -p "require('node:crypto').randomBytes(32).toString('base64url')"` 本机生成，勿把结果放入源码、命令历史或访问日志。
+- 在 HTTPS 代理上终止 TLS。向后端保留与 `PANEL_ORIGIN` 匹配的 `Host`（非默认端口须保留），**覆盖** `X-Forwarded-Proto` 为实际协议，并转发 `Authorization`。代理关闭 `/events` 的响应缓冲，空闲超时长于 15 秒；不能缓存控制台页面或事件流。后端不采用 `X-Forwarded-Host`、`X-Forwarded-For` 判断授权。
+- 若代理与后端分开运行，配置 `TRUSTED_PROXY_IPS` 为实际代理对端，使用防火墙或隔离网络禁止外部直连后端。该区段是 HTTP，不能跨不可信网络。代理还应对控制台请求做访问限制与认证限流，不把凭据写入访问日志。
+- 控制台地址为 `PANEL_ORIGIN` 加 `/panel`，账名固定 `panel`。普通 OBS 源继续访问 `/overlay`，订阅只读 `/events`；如需保护当前播出数据，请在代理或防火墙上限制图文层的访问。图文层不是公开分发服务。
 
 ---
 
@@ -228,10 +238,10 @@ node server.js
 先确认三件事：门清/非门清开关、符数是否被规则锁定（按钮变灰时上方会写原因）、场供与供托是否为当前值。算点口径是 M 联盟（上限三倍满），与雀魂等平台的累计役满规则不同。
 
 **Q：能局域网让别的机器看图文层吗？**
-服务默认只监听 `127.0.0.1`。需要时显式启动：`set HOST=0.0.0.0 && node server.js`，并在防火墙放行端口。服务本身没有账号体系，暴露后同网段任何人都能读取甚至修改局面；只建议在可信局域网临时使用，长期方案应放在带认证的反向代理后。
+服务默认只监听 `127.0.0.1`。只给局域网看图文层时，显式设置 `HOST=0.0.0.0` 与 `ALLOWED_HOSTS=screen.example.test`（按实际 Host 填写），服务会拒绝控制台、完整状态、选手库和写接口；仍应配合防火墙。需要远程操作时，按上面的「远程控制台与 HTTPS 代理」配置，不能仅依赖 `X-Zhibo-Client` 请求头。
 
 **Q：为什么直接用 `curl` 调用写接口返回 403？**
-所有写接口都要求同源请求头 `X-Zhibo-Client: panel` 和 `Content-Type: application/json`，用于阻止其他网页伪造操作。控制台页面会自动携带；脚本调试时需手动添加。读取接口 `GET /api/state` 不需要该请求头。
+写接口除要求 `X-Zhibo-Client: panel`、`Content-Type: application/json` 外，还校验当前部署的控制台权限。远程调用必须经已配置的 HTTPS 代理并通过认证；自定义请求头只是防跨站标记，不是凭据。
 
 **Q：想换自己的牌面素材？**
 替换 `public/assets/tiles/` 下的 PNG，保持文件名不变（`m1.png`…`m9.png`、`p*`、`s*`、`z1`–`z7`、赤宝 `m5r/p5r/s5r`、`back.png`）。素材授权问题见 [docs/OPEN-SOURCE.md](docs/OPEN-SOURCE.md#4-依赖与版权合规)。
@@ -249,14 +259,14 @@ node server.js
 
   | 接口 | 说明 |
   | --- | --- |
-  | `GET /api/state` | 当前完整状态 |
-  | `POST /api/action` | 所有写操作；可选 `group`（同一次操作共用一个撤销点）、`label`（撤销点名称，回执以 `undone:名字` 返回） |
+  | `GET /api/state` | 控制台完整状态（需控制台权限） |
+  | `POST /api/action` | 对局操作；可选 `group`（合并撤销点）和 `label`（撤销点名称） |
   | `POST /api/preview` | 算点预览，不落库 |
-  | `POST /api/upload` | 头像 / 队徽上传（base64，校验真实图片签名） |
-  | `GET\|POST /api/roster/*` | 选手、阵容、场况预设的增删改 |
-  | `GET /events` | SSE 状态流，图文层订阅 |
+  | `POST /api/upload` | 上传头像或队徽并保存引用（PNG/JPEG/WebP 签名校验） |
+  | `GET /api/roster`、`POST /api/roster/*` | 选手、阵容与场况预设的读写（需控制台权限） |
+  | `GET /events`、`GET /events?view=panel` | 图文层只读状态流、控制台完整状态流 |
 
-  所有 `POST /api/*` 必须携带 `Content-Type: application/json` 与 `X-Zhibo-Client: panel` 请求头；跨源 `Origin` 会被拒绝。`GET /api/state` 与 `/events` 仅允许同源访问。
+  所有 `POST /api/*` 校验控制台权限，要求 `Content-Type: application/json` 与 `X-Zhibo-Client: panel`；API 与事件流均拒绝不匹配的 `Origin`。
 
 - **役种引擎**（`public/js/yaku-shape.js`）：把每个役种还原成「4 面子 + 1 雀头」的结构要求（顺子/刻子、花色、点数、成对关系），用槽位打包求解能否共存；另有 `TIMING`（时点互斥）、`COMBO`（普通役升格役满）、`CONTAINS`（上位役包含下位役）三组规则。改动后建议跑一遍两两组合自检（435 对，当前 0 异常）。
 - **算点**（`src/scoring.js`）：输入番 / 符 / 是否亲家 / 自摸或荣和 / 本场，输出基本点、总点数与逐家支付。

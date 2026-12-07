@@ -15,16 +15,17 @@
 (function (root, factory) {
   const api = factory();
   if (typeof module === 'object' && module.exports) module.exports = api;
-  root.TileCount = api;
+  else root.TileCount = api;
 })(typeof window !== 'undefined' ? window : globalThis, function () {
   const LIMIT = 4;
 
   /* 赤 5 → 本位 5 */
   const RED = { m5r: 'm5', p5r: 'p5', s5r: 's5' };
 
+  const TILE_RE = /^(?:[mps](?:[1-9]|5r)|z[1-7])$/;
+  const isTile = (id) => typeof id === 'string' && TILE_RE.test(id);
   function base(id) {
-    if (!id) return null;
-    return RED[id] || id;
+    return isTile(id) ? (RED[id] || id) : null;
   }
 
   function tally(ids) {
@@ -86,6 +87,7 @@
   return {
     LIMIT,
     RED,
+    isTile,
     base,
     tally,
     used,

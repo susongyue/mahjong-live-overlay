@@ -1,25 +1,27 @@
 'use strict';
 
-// 立直麻将点数计算（M联盟规则：累计役满不采用，通常役上限三倍满）
+// 净番数不含场上固定 2 番；通常役封顶三倍满，基本点 1920 切上满贯。
 const ceil100 = (n) => Math.ceil(n / 100) * 100;
 
+function pointsTier(han, fu, opts) {
+  if (opts.yakuman) {
+    const mult = opts.yakumanMultiplier || 1;
+    return { base: 8000 * mult, limit: mult > 1 ? `役满 ×${mult}` : '役满' };
+  }
+  if (han >= 11) return { base: 6000, limit: '三倍满' };
+  if (han >= 8) return { base: 4000, limit: '倍满' };
+  if (han >= 6) return { base: 3000, limit: '跳满' };
+  const raw = fu * 2 ** (2 + han);
+  if (han >= 5 || raw >= 1920) return { base: 2000, limit: '满贯' };
+  return { base: raw, limit: null };
+}
+
 function basePoints(han, fu, opts = {}) {
-  if (opts.yakuman) return 8000 * (opts.yakumanMultiplier || 1);
-  if (han >= 11) return 6000;            // 三倍满
-  if (han >= 8) return 4000;             // 倍满
-  if (han >= 6) return 3000;             // 跳满
-  if (han >= 5) return 2000;             // 满贯
-  return Math.min(fu * Math.pow(2, 2 + han), 2000); // 4番40符以上切满贯
+  return pointsTier(han, fu, opts).base;
 }
 
 function limitName(han, fu, opts = {}) {
-  if (opts.yakuman) return opts.yakumanMultiplier > 1 ? `役满 ×${opts.yakumanMultiplier}` : '役满';
-  if (han >= 11) return '三倍满';
-  if (han >= 8) return '倍满';
-  if (han >= 6) return '跳满';
-  if (han >= 5) return '满贯';
-  if (han >= 3 && fu * Math.pow(2, 2 + han) > 2000) return '满贯';
-  return null;
+  return pointsTier(han, fu, opts).limit;
 }
 
 /**
@@ -38,7 +40,7 @@ function limitName(han, fu, opts = {}) {
 function computeWin(p) {
   const { han = 0, fu = 30, winner = 0, dealerIndex = 0, from = 0, isTsumo = false, honba = 0 } = p;
   const isDealer = winner === dealerIndex;
-  const base = basePoints(han, fu, p);
+  const { base, limit } = pointsTier(han, fu, p);
   const deltas = [0, 0, 0, 0];
   const payments = [];
 
@@ -61,7 +63,7 @@ function computeWin(p) {
   }
 
   const total = payments.reduce((s, x) => s + x.amount, 0);
-  return { base, total, deltas, payments, limit: limitName(han, fu, p), isDealer };
+  return { base, total, deltas, payments, limit, isDealer };
 }
 
 module.exports = { computeWin, basePoints, limitName, ceil100 };

@@ -1034,6 +1034,7 @@
 
 <script src="/js/tile-count.js"></script>
 <script src="/js/yaku-shape.js"></script>
+<script src="/js/yaku-rules.js"></script>
 <script nonce="__CSP_NONCE__">
 const SUIT = {m:'万',p:'筒',s:'索'};
 const ZI = ['','东','南','西','北','白','发','中'];
@@ -1042,7 +1043,7 @@ const API_HEADERS = { 'Content-Type': 'application/json', 'X-Zhibo-Client': 'pan
 const esc = (value) => String(value == null ? '' : value).replace(/[&<>"']/g, (c) => ({
   '&':'&amp;', '<':'&lt;', '>':'&gt;', '"':'&quot;', "'":'&#39;'
 }[c]));
-const safeTile = (value) => /^(?:[mps][1-9]r?|z[1-7])$/.test(String(value || '')) ? String(value) : '';
+const safeTile = (value) => window.TileCount.isTile(value) ? value : '';
 
 let state = null;
 let tileMode = 'dora';
@@ -1052,37 +1053,42 @@ let winner = 0;
 let from = 1;
 
 /* ---------- 通信 ---------- */
-/* 撤销粒度：一次完整操作只留一个撤销点。同一次操作里的多条请求共用一个 group，
-   服务端只在组内第一条请求前拍照；单独一步的操作（持点、立直、宝牌…）照常各算一步。 */
-let undoGroup = null;
-let undoGroupLabel = '';
+async function panelRequest(path, body){
+  try{
+    const response = await fetch(path, body === undefined ? undefined : {
+      method:'POST', headers:API_HEADERS, body:JSON.stringify(body)
+    });
+    const data = await response.json().catch(() => null);
+    if(response.ok && data && (body === undefined || data.ok === true)) return data;
+    return { ok:false, error:data?.error || `请求失败（HTTP ${response.status}）` };
+  }catch(e){
+    return { ok:false, error:'网络异常，无法确认操作结果，请检查当前局面' };
+  }
+}
 
 async function act(type, payload = {}, opts = {}){
   const body = { type, payload };
-  if(undoGroup) body.group = undoGroup;
-  /* 组名只跟着组内第一条请求走，后面几条不再单独命名 */
-  const label = opts.label || undoGroupLabel;
-  if(label) body.label = label;
-  undoGroupLabel = '';
-  const r = await fetch('/api/action', {
-    method:'POST', headers: API_HEADERS,
-    body: JSON.stringify(body)
-  });
-  return r.json();
+  if(opts.label) body.label = opts.label;
+  const data = await panelRequest('/api/action', body);
+  if(!data.ok) toast(data.error, 'err');
+  return data;
 }
 
-/* 把一次操作里的多条请求合成一个撤销点；嵌套调用沿用外层的 group */
-function grouped(fn, label){
-  if(undoGroup) return Promise.resolve().then(fn);
-  undoGroup = 'g' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
-  undoGroupLabel = label || '';
-  return Promise.resolve().then(fn).finally(() => { undoGroup = null; undoGroupLabel = ''; });
+const EVENT_URL = '/events?view=panel';
+const es = new EventSource(EVENT_URL);
+function connectionStatus(connected){
+  const failed = state?.persistence === 'error';
+  $('#dot').classList.toggle('off', !connected || failed);
+  $('#statusText').textContent = !connected ? '连接断开，重试中' : failed ? '对局保存失败，请检查存储' : '已连接';
 }
-
-const es = new EventSource('/events');
-es.onopen = () => { $('#dot').classList.remove('off'); $('#statusText').textContent = '已连接'; };
-es.onerror = () => { $('#dot').classList.add('off'); $('#statusText').textContent = '连接断开，重试中'; };
-es.onmessage = (e) => { state = JSON.parse(e.data); render(); };
+es.onopen = () => connectionStatus(true);
+es.onerror = () => connectionStatus(false);
+es.onmessage = (e) => {
+  state = JSON.parse(e.data);
+  connectionStatus(true);
+  if(state.handId !== submittedHandId) submittedHandId = null;
+  render();
+};
 
 /* ---------- 构建选手卡 ---------- */
 /* ---------- 队色预设 ---------- */
@@ -1093,8 +1099,8 @@ const SWATCH = [
 let swatchSeat = -1;
 
 function setSeatColor(i, color){
-  const arr = state.players.map((p, k) => (k === i ? { ...p, color } : p));
-  act('init', { players: arr }, { label: '更换队色' });
+  const players = Array.from({ length:4 }, (_, k) => k === i ? { color } : null);
+  act('init', { players }, { label: '更换队色' });
 }
 
 function closeSwatch(){
@@ -1338,8 +1344,8 @@ function buildPlayers(){
     el.querySelector('.dealer-btn').onclick = () => act('init', { dealerIndex:i }, { label: '设置亲家' });
     el.querySelectorAll('input[data-f]').forEach(inp => {
       inp.onchange = () => {
-        const arr = state.players.map((p, k) => k === i ? { ...p, [inp.dataset.f]: inp.value } : p);
-        act('init', { players: arr }, { label: '编辑选手资料' });
+        const players = Array.from({ length:4 }, (_, k) => k === i ? { [inp.dataset.f]:inp.value } : null);
+        act('init', { players }, { label: '编辑选手资料' });
       };
     });
 
@@ -1390,16 +1396,15 @@ filePick.onchange = async () => {
   if(!f || !pickTarget) return;
   const kind = pickTarget.kind, index = pickTarget.index;
   pickTarget = null;
+  let dataUrl;
   try{
-    const dataUrl = await shrinkImage(f, kind === 'logo' ? 900 : 480);
-    const r = await fetch('/api/upload', {
-      method: 'POST', headers: API_HEADERS,
-      body: JSON.stringify({ kind, index, dataUrl })
-    }).then((x) => x.json());
-    if(!r.ok) toast('上传失败：' + (r.error || '未知错误'), 'err');
+    dataUrl = await shrinkImage(f, kind === 'logo' ? 900 : 480);
   }catch(e){
     toast('图片读取失败，请换一张试试', 'err');
+    return;
   }
+  const r = await panelRequest('/api/upload', { kind, index, dataUrl });
+  if(!r.ok) toast('上传失败：' + r.error, 'err');
 };
 
 /* ---------- 宝牌选择器 ---------- */
@@ -1429,11 +1434,12 @@ function buildTileGrid(){
         if(doras.length >= 5){ toast('宝牌指示牌最多 5 张', 'err'); return; }
         act('doraAdd', { tile: t.id });
       }else{
-        if(winTile === t.id){ winTile = null; refreshTileGrid(); return; }
+        if(winTile === t.id){ winTile = null; refreshTileGrid(); preview(); return; }
         const chk = T.canSetWin({ doras, tile: t.id });
         if(!chk.ok){ toast(limitText(t.id, chk, 'win'), 'err'); return; }
         winTile = t.id;
         refreshTileGrid();
+        preview();
       }
     };
     grid.appendChild(b);
@@ -1441,108 +1447,17 @@ function buildTileGrid(){
 }
 
 /* ---------- 和了面板 ---------- */
-const YAKU = [
-  ['立直',1],['一发',1],['门前清自摸',1],['平和',1],['断幺九',1],['一杯口',1],
-  ['役牌·白',1],['役牌·发',1],['役牌·中',1],['役牌·场风',1],['役牌·自风',1],
-  ['岭上开花',1],['抢杠',1],['海底摸月',1],['河底捞鱼',1],
-  ['两立直',2],['三色同顺',2],['一气通贯',2],['混全带幺九',2],['七对子',2],
-  ['对对和',2],['三暗刻',2],['三色同刻',2],['小三元',2],['混老头',2],['三杠子',2],
-  ['混一色',3],['纯全带幺九',3],['二杯口',3],['清一色',6]
-];
-/* 单个役满一律 1 倍：十三面、单骑、纯正、大四喜都不额外翻倍 */
-const YAKUMAN = [
-  '国士无双','国士无双十三面','四暗刻','四暗刻单骑',
-  '大三元','小四喜','大四喜','字一色',
-  '绿一色','清老头','九莲宝灯','纯正九莲宝灯',
-  '四杠子','天和','地和'
-];
-/* 役满互斥：同一牌型的两种形态，以及牌型本身无法共存的组合 */
-const YAKUMAN_EXCL = [
-  // 同牌型不同形态
-  ['国士无双','国士无双十三面'],
-  ['四暗刻','四暗刻单骑'],
-  ['九莲宝灯','纯正九莲宝灯'],
-  ['小四喜','大四喜'],
-  ['天和','地和'],
-
-  // 字一色：全是字牌，没有数牌
-  ['字一色','绿一色'], ['字一色','清老头'],
-  ['字一色','九莲宝灯'], ['字一色','纯正九莲宝灯'],
-
-  // 绿一色：只有 2/3/4/6/8 索 + 发，没有万筒、没有其他字牌
-  ['绿一色','清老头'],
-  ['绿一色','九莲宝灯'], ['绿一色','纯正九莲宝灯'],
-  ['绿一色','大三元'], ['绿一色','小四喜'], ['绿一色','大四喜'],
-
-  // 清老头：全是数牌 1/9，完全没有字牌
-  ['清老头','九莲宝灯'], ['清老头','纯正九莲宝灯'],
-  ['清老头','大三元'], ['清老头','小四喜'], ['清老头','大四喜'],
-
-  // 九莲宝灯：单花色 1~9，门前清，开杠即破坏牌型
-  ['九莲宝灯','大三元'], ['九莲宝灯','小四喜'], ['九莲宝灯','大四喜'],
-  ['九莲宝灯','四杠子'],
-  ['纯正九莲宝灯','大三元'], ['纯正九莲宝灯','小四喜'], ['纯正九莲宝灯','大四喜'],
-  ['纯正九莲宝灯','四杠子'],
-
-  // 大三元 3 副字刻 + 四喜 3~4 副风刻，面子数放不下
-  ['大三元','小四喜'], ['大三元','大四喜']
-];
-
-/* 国士是 13 种幺九字牌各一张的特殊牌型：不存在刻子与顺子 */
-const KOKUSHI_KEYS = ['国士无双', '国士无双十三面'];
-const NO_KOKUSHI = [
-  '四暗刻', '四暗刻单骑', '大三元', '小四喜', '大四喜',
-  '字一色', '绿一色', '清老头', '九莲宝灯', '纯正九莲宝灯', '四杠子'
-];
-KOKUSHI_KEYS.forEach((k) => {
-  NO_KOKUSHI.forEach((x) => YAKUMAN_EXCL.push([k, x]));
-});
-const YEXCL = {};
-YAKUMAN_EXCL.forEach(([a, b]) => {
-  (YEXCL[a] = YEXCL[a] || []).push(b);
-  (YEXCL[b] = YEXCL[b] || []).push(a);
-});
+const { YAKU, YAKUMAN, YAKUMAN_MENZEN, OPEN_HAN, MENZEN_ONLY,
+  TSUMO_ONLY, RON_ONLY, FU_LIST, yakumanPair, fixedFu } = window.YakuRules;
 const picked = new Set();
-/* 标记为「食下」的役种（副露后按减番计）。只有 KUISAGARI 里的役种能进这个集合 */
 const pickedOpen = new Set();
-/* 手牌是否门清：由「符数」右侧的开关控制；非门清时食下役自动减番，不再逐个别手动选 */
+const KUISAGARI = OPEN_HAN;
 let closedHand = true;
-/* 食下减番表：门清 → 副露 的番数。只有这些役种存在食下情形 */
-const KUISAGARI = {
-  '三色同顺': 1,
-  '一气通贯': 1,
-  '混全带幺九': 1,
-  '纯全带幺九': 2,
-  '混一色': 2,
-  '清一色': 5
-};
-/* 这些役种只在门清时成立，一旦有食下标记就不能再选 */
-const MENZEN_ONLY = ['立直', '两立直', '一发', '门前清自摸', '平和', '一杯口', '二杯口', '七对子'];
-
 const pickedYakuman = new Set();
-let yakuMode = 'normal';   // 'normal' | 'yakuman'
+let yakuMode = 'normal';
 const counters = { dora:0, ura:0, aka:0, adj:0 };
-
-
-
-/* 面板沿用「两立直」（与主流平台一致），双立直 / 两立直 为同一役种 */
 const YAKU_ALIAS = { '两立直': '双立直（两立直）· 2 番，与立直不叠加' };
-const TSUMO_ONLY = ['门前清自摸', '海底摸月', '岭上开花'];
-const RON_ONLY = ['抢杠', '河底捞鱼'];
 const REQUIRES = { '一发': ['立直', '两立直'] };
-
-/* 牌型互斥由「4 面子 + 1 雀头」的结构求解得出（见 /yaku-shape.js）：
-   每个役种声明它需要的面子（顺子/刻子、花色、点数、成对关系）与牌面限制，
-   再把它们往 4 个槽里放，放不下即为互斥。这样不会再漏「二杯口 × 三色」这类组合。
-   此处只保留缓存与非结构性规则。 */
-const shapeCache = new Map();
-function shapeFeasible(names){
-  if(names.length < 2) return true;
-  const key = names.slice().sort().join('|');
-  if(!shapeCache.has(key)) shapeCache.set(key, window.YakuShape.feasible(names));
-  return shapeCache.get(key);
-}
-
 let manualFu = 30;
 
 function lockedSet(){
@@ -1559,35 +1474,27 @@ function lockedSet(){
 
 /* 符数锁定：七对子 25；平和自摸 20；平和荣和 30 */
 function fuLock(){
-  if(yakuMode === 'yakuman') return { v: 30, why: '役满不计符' };
-  if(picked.has('七对子')) return { v: 25, why: '七对子固定 25 符' };
-  if(picked.has('平和')){
-    return kind === 'tsumo'
-      ? { v: 20, why: '平和自摸固定 20 符' }
-      : { v: 30, why: '平和荣和固定 30 符' };
-  }
-  return null;
+  if(yakuMode === 'yakuman') return { v:30, why:'役满不计符' };
+  const v = fixedFu([...picked], kind === 'tsumo');
+  if(v === null) return null;
+  return { v, why:v === 25 ? '七对子固定 25 符' : `平和${kind === 'tsumo' ? '自摸' : '荣和'}固定 ${v} 符` };
 }
 
 /* 返回不可选原因，空串表示可选 */
 function offReason(name){
   if(picked.has(name)) return '';
+  if(!closedHand && MENZEN_ONLY.includes(name)) return '当前为非门清，不能选「' + name + '」';
   if(kind === 'ron' && TSUMO_ONLY.includes(name)) return '荣和不能使用「' + name + '」';
   if(kind === 'tsumo' && RON_ONLY.includes(name)) return '自摸不能使用「' + name + '」';
-  /* 时点冲突（第几巡）：结构求解看不到，单独先判一次，以便给出具体原因 */
-  const timing = window.YakuShape.timingConflict([...picked, name]);
-  if(timing) return timing;
-  /* 组合升格为役满（如三张三元牌 → 大三元） */
-  const combo = window.YakuShape.comboConflict([...picked, name]);
-  if(combo) return combo;
-  const hit = window.YakuShape.conflictWith(name, [...picked]);
-  if(hit) return hit.reason;
-  /* 上位役会取代下位役：整体校验前先把被包含的删掉，否则会自相矛盾 */
-  const absorbed = window.YakuShape.contains[name] || [];
+  const shape = window.YakuShape;
+  const absorbed = shape.contains[name] || [];
   const next = [...picked].filter((n) => !absorbed.includes(n));
   next.push(name);
-  if(!shapeFeasible(next)) return '与已选役种组合后牌型不成立';
-  return '';
+  const reqs = REQUIRES[name] || [];
+  if(reqs.length && !reqs.some((r) => next.includes(r))) next.push(reqs[0]);
+  const context = { closedHand, isTsumo:kind === 'tsumo' };
+  const why = shape.timingConflict(next) || shape.comboConflict(next, context) || shape.conflictWith(name, [...picked])?.reason;
+  return why || (shape.feasible(next, context) ? '' : '与已选役种组合后牌型不成立');
 }
 
 /* 当前生效的符数：被规则锁定时用锁定值，否则用玩家手选值 */
@@ -1619,10 +1526,9 @@ function yakumanMult(){
 
 function yakumanOff(name){
   if(pickedYakuman.has(name)) return '';
-  for(const p of pickedYakuman){
-    if((YEXCL[name] || []).includes(p)) return '同一牌型的另一种形态，只能选一个';
-  }
-  return '';
+  if(!closedHand && YAKUMAN_MENZEN.includes(name)) return `「${name}」要求门清`;
+  const pair = yakumanPair([name, ...pickedYakuman]);
+  return pair ? `「${pair[0]}」与「${pair[1]}」不能同时计分` : '';
 }
 
 function syncYaku(){
@@ -1942,7 +1848,6 @@ function buildYakuChips(){
   renderChips();
 }
 
-const FU_LIST = [20, 25, 30, 40, 50, 60, 70, 80, 90, 100, 110];
 
 function buildFu(){
   const row = $('#fuRow');
@@ -1983,35 +1888,144 @@ function hanTotal(){
   return Math.max(0, h);
 }
 
-let pvTimer = null;
-function preview(){
-  clearTimeout(pvTimer);
-  pvTimer = setTimeout(async () => {
-    const han = hanTotal();
-    const fu = currentFu();
-    const ym = yakuMode === 'yakuman';
-    const mult = ym ? yakumanMult() : 1;
-    const r = await fetch('/api/preview', {
-      method:'POST', headers: API_HEADERS,
-      body: JSON.stringify({ han: ym ? 13 * mult : han, fu: ym ? 30 : fu, winner, from, isTsumo: kind === 'tsumo', yakuman: ym, yakumanMultiplier: mult })
-    }).then(x => x.json());
+let settlementPending = false;
+let submittedHandId = null;
 
-    const empty = (han === 0 && !ym);
-    /* 大字 = 打点合计（各家应付之和，含场供）；场供另以「+N 场供」标在番符右侧，
-       下方收支同样拆成「基础 + 场供」，与图文层一致 */
-    const honba = Number(state.honba) || 0;
-    const hbEach = honba * (kind === 'tsumo' ? 100 : 300);
-    const hbTag = honba ? ` <i class="pv-hb">+${honba} 场供</i>` : '';
-    const hbChip = honba ? `<i class="hb">+${hbEach.toLocaleString('en-US')}</i>` : '';
-    /* 役满不计符：场供只挂在「役满」标签后面，避免和番符行重复 */
-    $('#pvHanfu').innerHTML = ym ? '' : `${han}番 ${fu}符` + (empty ? '' : hbTag);
-    $('#pvLimit').innerHTML = esc(r.result.limit || '') + (ym && !empty ? hbTag : '');
-    $('#pvTotal').textContent = empty ? '—' : r.result.total.toLocaleString('en-US');
-    $('#pvTotal').classList.toggle('dim', empty);
-    $('#pvHint').style.display = empty ? '' : 'none';
-    $('#pvPay').innerHTML = empty ? '' : r.result.payments.map(p =>
-      `${esc(state.players[p.from] && state.players[p.from].name)} <b>−${Math.max(0, p.amount - hbEach).toLocaleString('en-US')}</b>${hbChip}`
-    ).join('　') + (r.pot ? `　｜　供托 <b>+${r.pot.toLocaleString('en-US')}</b>` : '');
+function settlementBlock(){
+  if(!state?.handId) return '等待同步当前局面';
+  if(state.finished) return '本场已结束';
+  if(state.result) return '请先清屏或等待自动清屏';
+  if(submittedHandId === state.handId) return '等待同步结算结果';
+  return '';
+}
+
+function syncSettlementButtons(){
+  const block = settlementBlock();
+  for(const id of ['#btnPublish', '#btnDraw', '#btnNext', '#btnRepeat']){
+    const btn = $(id);
+    btn.disabled = settlementPending || !!block;
+    btn.title = settlementPending ? '正在提交…' : block;
+  }
+}
+
+async function submitSettlement(type, payload, onSuccess, opts){
+  if(settlementPending) return;
+  settlementPending = true;
+  syncSettlementButtons();
+  try{
+    if(!(await act(type, payload, opts)).ok) return;
+    submittedHandId = payload.handId;
+    if(onSuccess) onSuccess();
+  }finally{
+    settlementPending = false;
+    if(state?.handId !== submittedHandId) submittedHandId = null;
+    if(state) render();
+  }
+}
+
+function buildWinPayload(){
+  const yakuman = yakuMode === 'yakuman';
+  if(yakuman ? !pickedYakuman.size : !picked.size) return null;
+  const yakumanMultiplier = yakuman ? yakumanMult() : 1;
+  const yaku = yakuman
+    ? [...pickedYakuman].map(name => ({ name, han:0 }))
+    : [...picked].map(name => ({ name, han:hanOf(name) }));
+  if(!yakuman){
+    Object.entries({ dora:'宝牌', ura:'里宝牌', aka:'赤宝牌', adj:'其他' }).forEach(([k, name]) => {
+      if(counters[k]) yaku.push({ name, han:counters[k] });
+    });
+  }
+  const isTsumo = kind === 'tsumo';
+  return {
+    handId:state.handId, winner, from:isTsumo ? (winner + 1) % 4 : from, isTsumo,
+    han:yakuman ? 13 * yakumanMultiplier : hanTotal(), fu:currentFu(),
+    yaku, yakuman, yakumanMultiplier, winTile, closedHand
+  };
+}
+
+function showPreviewHint(text){
+  $('#pvHanfu').textContent = '';
+  $('#pvLimit').textContent = '';
+  $('#pvTotal').textContent = '—';
+  $('#pvTotal').classList.add('dim');
+  $('#pvPay').textContent = '';
+  $('#pvHint').textContent = text;
+  $('#pvHint').style.display = '';
+}
+
+let previewPayHtml = '';
+function renderPreviewPayment(r, payload){
+  const { payments, honba } = r.result;
+  const hbEach = honba * (payload.isTsumo ? 100 : 300);
+  const hbChip = honba ? `<i class="hb">+${hbEach.toLocaleString('en-US')}</i>` : '';
+  const html = payments.map(p =>
+    `${esc(state.players[p.from]?.name)} <b>−${Math.max(0, p.amount - hbEach).toLocaleString('en-US')}</b>${hbChip}`
+  ).join('　') + (r.pot ? `　｜　供托 <b>+${r.pot.toLocaleString('en-US')}</b>` : '');
+  if(html !== previewPayHtml){
+    $('#pvPay').innerHTML = html;
+    previewPayHtml = html;
+  }
+}
+
+function showPreview(r, payload){
+  const { limit, total, honba, han, fu } = r.result;
+  const hbTag = honba ? ` <i class="pv-hb">+${honba} 场供</i>` : '';
+  $('#pvHanfu').innerHTML = payload.yakuman ? '' : `${han}番 ${fu}符` + hbTag;
+  $('#pvLimit').innerHTML = esc(limit || '') + (payload.yakuman ? hbTag : '');
+  $('#pvTotal').textContent = total.toLocaleString('en-US');
+  $('#pvTotal').classList.remove('dim');
+  $('#pvHint').style.display = 'none';
+  renderPreviewPayment(r, payload);
+}
+
+let pvTimer = null;
+let pvController = null;
+let pvSeq = 0;
+let pvKey = null;
+let pvData = null;
+function preview(){
+  const blocked = settlementBlock();
+  const payload = blocked ? null : buildWinPayload();
+  const hint = blocked || (yakuMode === 'yakuman' ? '请选择至少一项役满' : '请选择至少一项役种（不含宝牌及其他加番）');
+  const key = payload ? JSON.stringify([payload, state.dealerIndex, state.honba, state.kyoutaku, state.doras,
+    state.players.map((p) => p.score)]) : hint;
+  if(key === pvKey){
+    if(pvData) renderPreviewPayment(pvData, payload);
+    return;
+  }
+  pvKey = key;
+  pvData = null;
+  previewPayHtml = '';
+  clearTimeout(pvTimer);
+  pvController?.abort();
+  const seq = ++pvSeq;
+  showPreviewHint(payload ? '正在计算点数…' : hint);
+  if(!payload) return;
+  pvTimer = setTimeout(async () => {
+    const controller = new AbortController();
+    pvController = controller;
+    try{
+      const response = await fetch('/api/preview', {
+        method:'POST', headers: API_HEADERS, body: JSON.stringify(payload), signal:controller.signal
+      });
+      const data = await response.json().catch(() => null);
+      if(seq !== pvSeq) return;
+      if(!response.ok || data?.ok !== true){
+        // 校验失败可复用；暂时不可用时，下一次刷新应重新请求相同预览。
+        if(response.status >= 500 || response.ok) pvKey = null;
+        showPreviewHint(data?.error || `预览失败（HTTP ${response.status}）`);
+        return;
+      }
+      showPreview(data, payload);
+      pvData = data;
+    }catch(e){
+      if(seq === pvSeq && !controller.signal.aborted){
+        pvKey = null;
+        showPreviewHint('预览失败，请检查连接');
+      }
+    }finally{
+      if(pvController === controller) pvController = null;
+    }
   }, 90);
 }
 
@@ -2055,6 +2069,7 @@ function render(){
   });
 
   syncAutoClear();
+  syncSettlementButtons();
   $('#windSeg').querySelectorAll('button').forEach(b => b.classList.toggle('on', b.dataset.wind === state.roundWind));
   $('#roundNum .v').textContent = state.roundNum;
   $('#honbaNum .v').textContent = state.honba;
@@ -2082,7 +2097,7 @@ function render(){
   });
 
   const fromSel = $('#fromSel');
-  fromSel.innerHTML = state.players.map((p, i) =>
+  fromSel.innerHTML = state.players.map((p, i) => i === winner ? '' :
     `<option value="${i}" ${i === from ? 'selected' : ''}>${esc(p.name.split(' ')[0] || `${i + 1}号位`)}</option>`).join('');
   fromSel.style.display = kind === 'ron' ? '' : 'none';
   fromSel.onchange = () => { from = +fromSel.value; preview(); };
@@ -2115,11 +2130,14 @@ function render(){
   preview();
 }
 
+let doraStripKey = null;
 function renderDoraStrip(){
   const strip = $('#doraStrip');
   if(!strip) return;
-  /* 与图文层一致：最多 5 个位置，超出部分不渲染 */
-  const doras = (state.doras || []).slice(0, 5);
+  const doras = (state?.doras || []).slice(0, 5);
+  const key = doras.join(',');
+  if(key === doraStripKey) return;
+  doraStripKey = key;
   strip.innerHTML = doras.map((t, i) => {
     const tile = safeTile(t);
     return tile
@@ -2138,7 +2156,7 @@ function renderDoraStrip(){
 /* 参与张数统计的「和了牌」：正在编辑的优先，其次取已发布结果里的那张 */
 function countedWinTile(){
   if(winTile) return winTile;
-  const r = state.result;
+  const r = state?.result;
   return (r && r.type === 'win' && r.winTile) ? r.winTile : null;
 }
 
@@ -2153,24 +2171,27 @@ function limitText(id, chk, mode){
   return `${name} 的指示牌已有 ${chk.doraCount} 张，再作和了牌会超过 4 张`;
 }
 
+let tileGridKey = null;
 function refreshTileGrid(){
-  const doras = state.doras || [];
+  const doras = state?.doras || [];
   const T = window.TileCount;
   const win = countedWinTile();
-  const usedMap = T ? T.used({ doras, win }) : {};
+  const key = JSON.stringify([tileMode, doras, win, winTile]);
+  if(key === tileGridKey) return;
+  tileGridKey = key;
+  const usedMap = T.used({ doras, win });
+  const doraMap = T.tally(doras);
 
   document.querySelectorAll('#tileGrid .tsel').forEach(b => {
     const id = b.dataset.tile;
     const on = tileMode === 'dora' ? doras.includes(id) : id === winTile;
     b.classList.toggle('on', on);
 
-    /* 张数校验：指示牌与和了牌共用同一套 4 张上限，赤 5 计入本位 5 */
-    const n = usedMap[T ? T.base(id) : id] || 0;
-    const chk = T
-      ? (tileMode === 'dora'
-        ? T.canAddDora({ doras, win, tile: id })
-        : T.canSetWin({ doras, tile: id }))
-      : { ok: true };
+    const tile = T.base(id);
+    const n = usedMap[tile] || 0;
+    const doraCount = doraMap[tile] || 0;
+    const winCount = n - doraCount;
+    const chk = { ok:(tileMode === 'dora' ? n : doraCount) < T.LIMIT, count:n, doraCount, winCount };
 
     b.classList.toggle('spent', !chk.ok);
     b.setAttribute('aria-disabled', chk.ok ? 'false' : 'true');
@@ -2431,8 +2452,13 @@ $('#kyoNum').onclick = (e) => {
   const b = e.target.closest('button');
   if(b) act('kyoutaku', { value: Math.max(0, state.kyoutaku + (+b.dataset.k)) });
 };
-$('#btnNext').onclick = () => act('nextHand', { repeat:false }, { label: '下一局' });
-$('#btnRepeat').onclick = () => act('nextHand', { repeat:true }, { label: '连庄' });
+$('#btnNext').onclick = () => moveHand(false, '下一局');
+$('#btnRepeat').onclick = () => moveHand(true, '连庄');
+function moveHand(repeat, label){
+  const block = settlementBlock();
+  if(block){ toast(block, 'warn'); return; }
+  return submitSettlement('nextHand', { handId:state.handId, repeat }, null, { label });
+}
 
 $('#kindSeg').onclick = (e) => {
   const b = e.target.closest('button');
@@ -2512,46 +2538,29 @@ function restorePublishForm(){
 }
 
 $('#btnPublish').onclick = async () => {
-  const han = hanTotal();
-  const fu = currentFu();
-  const ym = yakuMode === 'yakuman';
-  const mult = ym ? yakumanMult() : 1;
-  const yaku = ym
-    ? [...pickedYakuman].map(n => ({ name:n, han: 0 }))
-    : [...picked].map(n => ({ name:n, han: hanOf(n) }));
-  const extra = [];
-  if(counters.dora) extra.push({ name:'宝牌', han:counters.dora });
-  if(counters.ura) extra.push({ name:'里宝牌', han:counters.ura });
-  if(counters.aka) extra.push({ name:'赤宝牌', han:counters.aka });
-  if(counters.adj) extra.push({ name:'其他', han:counters.adj });
-
-  lastPublishForm = capturePublishForm();
-  await act('win', {
-    winner, from, isTsumo: kind === 'tsumo',
-    han: ym ? 13 * mult : han,
-    fu: ym ? 30 : fu,
-    yaku: ym ? yaku : [...yaku, ...extra],
-    yakuman: ym, yakumanMultiplier: mult,
-    winTile
+  if(settlementPending) return;
+  const block = settlementBlock();
+  if(block){ toast(block, 'warn'); return; }
+  const payload = buildWinPayload();
+  if(!payload){ toast(yakuMode === 'yakuman' ? '请选择至少一项役满' : '请选择至少一项役种', 'warn'); return; }
+  const form = capturePublishForm();
+  await submitSettlement('win', payload, () => {
+    lastPublishForm = form;
+    winTile = null; tileMode = 'dora';
+    document.querySelectorAll('#tileModeSeg button').forEach(b => b.classList.toggle('on', b.dataset.mode === tileMode));
+    picked.clear(); pickedOpen.clear(); pickedYakuman.clear(); closedHand = true;
+    counters.dora = counters.ura = counters.aka = counters.adj = 0;
+    updateClosedBtn(); setYakuMode('normal');
   });
-  winTile = null;
-  tileMode = 'dora';
-  document.querySelectorAll('#tileModeSeg button').forEach(x => x.classList.toggle('on', x.dataset.mode === 'dora'));
-  refreshTileGrid();
-
-  picked.clear();
-  pickedOpen.clear();
-  pickedYakuman.clear();
-  closedHand = true;
-  updateClosedBtn();
-  setYakuMode('normal');
-  counters.dora = counters.ura = counters.aka = counters.adj = 0;
 };
 
 $('#btnDraw').onclick = async () => {
+  const block = settlementBlock();
+  if(block){ toast(block, 'warn'); return; }
   const tenpai = [...document.querySelectorAll('#drawWhos button')].map(b => b.classList.contains('on'));
-  await act('draw', { tenpai });
-  document.querySelectorAll('#drawWhos button').forEach(b => b.classList.remove('on'));
+  await submitSettlement('draw', { handId:state.handId, tenpai }, () => {
+    document.querySelectorAll('#drawWhos button').forEach(b => b.classList.remove('on'));
+  });
 };
 
 /* 撤销：一个撤销点 = 一次完整操作，回执里带上被撤销操作的名称 */
@@ -2591,9 +2600,9 @@ function syncAutoClear(){
 function tickClearCd(){
   const el = $('#clearCd');
   if(!el) return;
-  const ms = Number(state && state.autoClear) || 0;
-  if(!state || !state.result || ms <= 0){ el.textContent = ''; el.title = ''; return; }
-  const left = Math.ceil((Number(state.resultStamp) + ms - Date.now()) / 1000);
+  const deadline = Number(state?.clearAt) || 0;
+  if(!state?.result || !deadline){ el.textContent = ''; el.title = ''; return; }
+  const left = Math.ceil((deadline - Date.now()) / 1000);
   el.textContent = left > 0 ? left + 's' : '';
   el.title = left > 0 ? `${left} 秒后自动清屏` : '';
 }
@@ -2604,7 +2613,7 @@ $('#btnReset').onclick = async () => {
     { title: '重置全场？', okText: '确认重置', danger: true }
   );
   if(!ok) return;
-  await act('reset');
+  if(!(await act('reset')).ok) return;
   toast('已重置为空白状态');
 };
 
@@ -2615,10 +2624,10 @@ window.addEventListener('keydown', (e) => {
 /* ---------- 选手库 ---------- */
 let roster = { players: [], lineups: [] };
 
-function rosterPost(path, body){
-  return fetch('/api/roster/' + path, {
-    method:'POST', headers: API_HEADERS, body: JSON.stringify(body)
-  }).then(r => r.json());
+async function rosterPost(path, body){
+  const result = await panelRequest('/api/roster/' + path, body);
+  if(!result.ok) toast('选手库操作失败：' + result.error, 'err');
+  return result;
 }
 
 /* ---------- 场况预设 ---------- */
@@ -2648,18 +2657,23 @@ function renderPresets(){
     : '<div class="m-empty">还没有场况预设，在「局面」卡右上角点「存」</div>';
 }
 
+async function loadRosterData(){
+  const result = await panelRequest('/api/roster');
+  if(Array.isArray(result.players) && Array.isArray(result.lineups)) return result;
+  toast('读取选手库失败：' + (result.error || '服务返回的数据格式无效'), 'err');
+  return null;
+}
+
 async function reloadPresets(){
-  try{
-    const r = await fetch('/api/roster').then((x) => x.json());
-    presets = Array.isArray(r.presets) ? r.presets : [];
-    renderPresets();
-  }catch(e){ /* 忽略 */ }
+  const r = await loadRosterData();
+  if(!r) return;
+  presets = Array.isArray(r.presets) ? r.presets : [];
+  renderPresets();
 }
 
 async function applyPreset(id){
-  if(!id) return;
-  await act('applyPreset', { id });
-  render();
+  if(!id) return false;
+  return (await act('applyPreset', { id })).ok;
 }
 
 async function savePreset(){
@@ -2676,7 +2690,7 @@ async function savePreset(){
     kyoutaku: state.kyoutaku,
     dealerIndex: state.dealerIndex
   });
-  if(!r.ok){ toast('保存失败：' + (r.error || '未知错误'), 'err'); return; }
+  if(!r.ok) return;
   roster = r.roster;
   presets = r.roster.presets || [];
   renderPresets();
@@ -2753,7 +2767,9 @@ function renderRoster(){
 }
 
 async function openRoster(){
-  roster = await fetch('/api/roster').then((r) => r.json());
+  const loaded = await loadRosterData();
+  if(!loaded) return;
+  roster = loaded;
   presets = Array.isArray(roster.presets) ? roster.presets : [];
   renderRoster();
   renderPresets();
@@ -2788,56 +2804,54 @@ async function saveSeat(i, btn){
     id: p.id,
     name: p.name, team: p.team, avatar: p.avatar, color: p.color
   });
-  if(!r.ok){ toast('保存失败：' + (r.error || '未知错误'), 'err'); return; }
+  if(!r.ok) return;
   roster = r.roster;
   tipAt(btn, exist ? `已覆盖 #${shortId(p.id)}` : `已存入选手库 #${shortId(p.id)}`);
   renderRoster();
 }
 
-async function applySeat(i, rec){
-  const arr = state.players.map((p, k) =>
-    (k === i
-      ? { ...p, id: rec.id, name: rec.name, team: rec.team, color: rec.color || null }
-      : p));
-  /* 资料 + 头像两条请求算一次操作：撤销一步就回到换人之前 */
-  await grouped(async () => {
-    await act('init', { players: arr });
-    await act('setAvatar', { index: i, url: rec.avatar || null });
-  }, '更换选手');
+function seatProfile(rec){
+  return { id:rec.id, name:rec.name, team:rec.team, color:rec.color || null, avatar:rec.avatar || null };
 }
 
 async function applyPlayerToSeat(id, seat, btn){
   const rec = roster.players.find((x) => x.id === id);
   if(!rec) return;
-  await applySeat(seat, rec);
+  const players = Array.from({ length:4 }, (_, i) => i === seat ? seatProfile(rec) : null);
+  if(!(await act('init', { players }, { label:'更换选手' })).ok) return;
   tipAt(btn, `已把「${rec.name || '未命名'}」换到 ${seat + 1} 号位`);
 }
 
 async function applyLineup(id, btn){
   const l = roster.lineups.find((x) => x.id === id);
   if(!l) return;
-  /* 四家一起套用 = 一次操作（最多 8 条请求），只留一个撤销点 */
-  await grouped(async () => {
-    for(let i = 0; i < 4; i++){
-      const rec = roster.players.find((x) => x.id === l.ids[i]);
-      if(rec) await applySeat(i, rec);
-    }
-  }, '套用阵容');
+  const players = l.ids.map((seatId) => {
+    const rec = roster.players.find((x) => x.id === seatId);
+    return rec ? seatProfile(rec) : null;
+  });
+  if(!players.some(Boolean)){
+    toast('这个阵容没有可套用的选手', 'warn');
+    return;
+  }
+  if(!(await act('init', { players }, { label:'套用阵容' })).ok) return;
   tipAt(btn, `阵容「${l.name}」已套用`);
 }
 
 async function saveLineup(){
+  if(!state) return;
   const name = $('#lineupName').value.trim();
-  const ids = state.players.map((p) => {
-    const r = roster.players.find((x) => x.name === p.name && x.team === p.team);
-    return r ? r.id : null;
-  });
-  if(ids.every((x) => !x)){ toast('当前四家都还没存入库，先点「存入库」', 'warn'); return; }
+  const savedIds = new Set(roster.players.map((player) => player.id));
+  const ids = state.players.map((player) => savedIds.has(player.id) ? player.id : null);
+  if(ids.every((id) => id === null)){
+    toast('当前四家都还没存入库，先点「存入库」', 'warn');
+    return;
+  }
   const r = await rosterPost('save-lineup', { name, ids });
-  if(!r.ok){ toast('保存失败：' + (r.error || '未知错误'), 'err'); return; }
+  if(!r.ok) return;
   roster = r.roster;
   $('#lineupName').value = '';
   renderRoster();
+  toast(`已保存阵容「${r.lineup.name}」`);
 }
 
 $('#btnRoster').onclick = openRoster;
@@ -2868,7 +2882,7 @@ $('#rosterModal').addEventListener('click', async (e) => {
   }
   if(b.dataset.applypreset){
     const pre = presets.find((x) => x.id === b.dataset.applypreset);
-    await applyPreset(b.dataset.applypreset);
+    if(!await applyPreset(b.dataset.applypreset)) return;
     tipAt(b, `场况已切到「${pre ? pre.name : ''}」`);
     return;
   }

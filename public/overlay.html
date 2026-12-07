@@ -659,6 +659,12 @@ function placeDealerBar(s){
 function animateScore(index, from, to){
   const card = cards[index];
   const node = card.score;
+  if(document.body.classList.contains('noanim')){
+    if(card.scoreRaf) cancelAnimationFrame(card.scoreRaf);
+    card.scoreRaf = 0;
+    node.textContent = to.toLocaleString('en-US');
+    return;
+  }
   if(card.scoreRaf) cancelAnimationFrame(card.scoreRaf);
   node.classList.remove('bump');
   void node.offsetWidth;
@@ -769,25 +775,27 @@ function revealPlay(s){
     revealApplyScore(w);
   };
 
+  const noanim = document.body.classList.contains('noanim');
   const showLosers = () => {
     let k = 0;
     for(let i = 0; i < 4; i++){
       if(i === w) continue;
       const val = (r.deltas && r.deltas[i]) || 0;
-      const delay = k * 130;
-      k++;
+      const delay = k++ * 130;
       if(!val) continue;
-      reveal.timers.push(setTimeout(() => {
+      const showLoser = () => {
         const c = cards[i];
         c.revealMain.textContent = val.toLocaleString('en-US');
         c.revealMain.className = 'rd main down';
         c.reveal.classList.add('show');
         revealApplyScore(i);
-      }, delay));
+      };
+      if(noanim) showLoser();
+      else reveal.timers.push(setTimeout(showLoser, delay));
     }
   };
 
-  if(document.body.classList.contains('noanim')){
+  if(noanim){
     showWinner();
     showLosers();
     return;
@@ -1046,14 +1054,14 @@ function startCd(s){
   el.style.animation = 'none';
   void el.offsetWidth;
   const ms = Number(s.autoClear) || 0;
-  const stamp = Number(s.resultStamp) || 0;
-  const left = ms > 0 ? Math.max(0, ms - (Date.now() - stamp)) : 0;
+  const clearAt = Number(s.clearAt) || 0;
+  const left = clearAt > 0 ? Math.max(0, clearAt - Date.now()) : 0;
   if(!s.result || left <= 0 || document.body.classList.contains('noanim')){
     el.style.display = 'none';
     return;
   }
   el.style.display = '';
-  el.style.animation = 'cdShrink ' + left + 'ms linear forwards';
+  el.style.animation = `cdShrink ${Math.max(ms, left)}ms linear -${Math.max(0, ms - left)}ms forwards`;
 }
 
 function renderResult(s){
@@ -1063,9 +1071,15 @@ function renderResult(s){
     box.classList.remove('show');
     if(pointsRaf){ cancelAnimationFrame(pointsRaf); pointsRaf = 0; }
     lastResultSig = '';
+    delete box.dataset.clearKey;
     return;
   }
   const sig = `${s.resultStamp}|${JSON.stringify(r)}`;
+  const clearKey = `${s.resultStamp}|${s.clearAt || 0}|${s.autoClear || 0}`;
+  if(box.dataset.clearKey !== clearKey){
+    box.dataset.clearKey = clearKey;
+    startCd(s);
+  }
   if(sig === lastResultSig){
     box.classList.add('show');
     return;
@@ -1106,7 +1120,6 @@ function renderResult(s){
     $('rYakuSum').textContent = '';
     $('rYakuSum').style.display = 'none';
     box.classList.add('show');
-    startCd(s);
     return;
   }
 
@@ -1249,7 +1262,6 @@ function renderResult(s){
   pay.innerHTML = payRows.join('');
 
   box.classList.add('show');
-  startCd(s);
 }
 
 const es = new EventSource('/events');

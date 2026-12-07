@@ -5,12 +5,20 @@ const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 const { URL } = require('url');
-const { computeWin } = require('./src/scoring');
+const { advanceRound, MAX_HONBA } = require('./src/round');
+const { HAND_ID_RE, SettlementError, requireOpenHand, prepareWin, prepareDraw } = require('./src/settlement');
+const { loadJson, atomicWrite, createWriteQueue } = require('./src/storage');
+const { createAccessPolicy } = require('./src/access');
+const { createStateFeed } = require('./src/state-feed');
+const { newPlayerId, newRecordId, recoverIds, lineupSeatIds, PLAYER_ID_RE, isRecordId } = require('./src/identity');
 const TileCount = require('./public/js/tile-count');
 
-const PORT = Math.max(1, Math.min(65535, Number(process.env.PORT) || 7788));
-/* 默认只监听本机。确需局域网访问时显式设置 HOST，并自行承担访问控制责任。 */
-const HOST = process.env.HOST || '127.0.0.1';
+const portSetting = process.env.PORT || '7788';
+const PORT = Number(portSetting);
+if (!/^\d{1,5}$/.test(portSetting) || PORT < 1 || PORT > 65535) throw new Error('PORT 必须为 1–65535 的整数');
+/* 默认只监听本机；非回环仅提供只读图文层，除非明确配置远程控制台。 */
+const HOST = process.env.HOST === '[::1]' ? '::1' : process.env.HOST || '127.0.0.1';
+const accessPolicy = createAccessPolicy({ host: HOST, port: PORT, env: process.env });
 /* 和了 / 流局结算后的自动清屏时长（毫秒），0 = 关闭；可在控制台右上角改 */
 const AUTO_CLEAR_MS = 5000;
 const ROOT = __dirname;
@@ -31,12 +39,10 @@ const MAX_TEXT_NAME = 40;
 const MAX_TEXT_TEAM = 60;
 const MAX_HISTORY_STEPS = 80;
 const MAX_HISTORY_BYTES = 8 * 1024 * 1024;
-const MAX_SSE_CLIENTS = 32;
-const MAX_SSE_BUFFER = 1024 * 1024;
-const PLAYER_ID_RE = /^p[23456789abcdefghjkmnpqrstuvwxyz]{6}$/;
-const ROSTER_ID_RE = /^[A-Za-z0-9_-]{1,40}$/;
+const MAX_ROSTER_PLAYERS = 500;
+const MAX_ROSTER_RECORDS = 300;
 const COLOR_RE = /^#[0-9a-fA-F]{6}$/;
-const TILE_RE = /^(?:[mps][1-9]r?|z[1-7])$/;
+const isTile = TileCount.isTile;
 const WAIT_TILE_RE = /^(?:[mps][1-9]|z[1-7])$/;
 const IMAGE_EXT_RE = /^\.(?:png|jpe?g|webp)$/i;
 
@@ -48,17 +54,14 @@ const DEFAULT_PLAYERS = [
   { name: '', team: '', color: null, score: 25000, waits: [] },
 ];
 
-/* 选手唯一 ID：p + 6 位，剔除 0/1/i/l/o 等易混字符，便于肉眼辨识 */
-const ID_CHARS = '23456789abcdefghjkmnpqrstuvwxyz';
-function newPlayerId() {
-  let out = 'p';
-  for (let k = 0; k < 6; k++) out += ID_CHARS[Math.floor(Math.random() * ID_CHARS.length)];
-  return out;
+function newHandId() {
+  return crypto.randomBytes(24).toString('base64url');
 }
 
 function isRecord(v) {
   return !!v && typeof v === 'object' && !Array.isArray(v);
 }
+
 
 function cleanText(value, max) {
   return String(value == null ? '' : value)
@@ -78,11 +81,6 @@ function safeScore(value, fallback) {
   return Math.min(1e9, Math.max(-1e9, Math.trunc(n)));
 }
 
-function isTile(value) {
-  if (typeof value !== 'string' || !TILE_RE.test(value)) return false;
-  return !value.endsWith('r') || value[1] === '5';
-}
-
 function safeUploadUrl(raw) {
   if (raw == null || raw === '') return null;
   const clean = String(raw).split(/[?#]/, 1)[0];
@@ -91,7 +89,7 @@ function safeUploadUrl(raw) {
   return '/uploads/' + m[1];
 }
 
-function normalizePlayer(pl, index) {
+function normalizePlayer(pl) {
   const src = isRecord(pl) ? pl : {};
   const waits = Array.isArray(src.waits)
     ? [...new Set(src.waits.filter((t) => typeof t === 'string' && WAIT_TILE_RE.test(t)))].slice(0, 34)
@@ -102,7 +100,7 @@ function normalizePlayer(pl, index) {
     color: COLOR_RE.test(String(src.color || '')) ? String(src.color) : null,
     score: safeScore(src.score, 25000),
     waits,
-    id: PLAYER_ID_RE.test(String(src.id || '')) ? String(src.id) : newPlayerId(),
+    id: isRecordId(src.id) ? src.id : null,
     riichi: !!src.riichi,
     avatar: safeUploadUrl(src.avatar),
   };
@@ -122,12 +120,16 @@ function normalizeResult(result) {
       han: 0,
       fu: 0,
       yaku: [],
-      honba: clampInt(result.honba, 0, 10000, 0),
+      honba: clampInt(result.honba, 0, MAX_HONBA, 0),
+      pot: clampInt(result.pot, 0, 1e9, 0),
+      potAwards: Array.from({ length: 4 }, (_, i) => safeScore(result.potAwards?.[i], 0)),
     };
   }
   if (result.type !== 'win') return null;
   const winner = clampInt(result.winner, 0, 3, 0);
-  const from = clampInt(result.from, 0, 3, 0);
+  const isTsumo = !!result.isTsumo;
+  const from = isTsumo ? null : clampInt(result.from, 0, 3, 0);
+  const dealerIndex = clampInt(result.dealerIndex, 0, 3, 0);
   const deltas = Array.from({ length: 4 }, (_, i) => safeScore(result.deltas && result.deltas[i], 0));
   const payments = Array.isArray(result.payments)
     ? result.payments.slice(0, 4).map((x) => ({
@@ -136,7 +138,7 @@ function normalizeResult(result) {
       }))
     : [];
   const yaku = Array.isArray(result.yaku)
-    ? result.yaku.slice(0, 30).map((x) => ({
+    ? result.yaku.slice(0, 34).map((x) => ({
         name: cleanText(x && x.name, 30),
         han: clampInt(x && x.han, 0, 100, 0),
       }))
@@ -145,8 +147,9 @@ function normalizeResult(result) {
     type: 'win',
     winner,
     from,
-    isTsumo: !!result.isTsumo,
-    han: clampInt(result.han, 0, 100, 0),
+    isTsumo,
+    isDealer: winner === dealerIndex,
+    han: clampInt(result.han, 0, 195, 0),
     fu: clampInt(result.fu, 20, 200, 30),
     yaku,
     winTile: isTile(result.winTile) ? result.winTile : null,
@@ -156,7 +159,7 @@ function normalizeResult(result) {
     limit: result.limit == null ? null : cleanText(result.limit, 20),
     total: clampInt(result.total, 0, 1e9, 0),
     honba: clampInt(result.honba, 0, 10000, 0),
-    dealerIndex: clampInt(result.dealerIndex, 0, 3, 0),
+    dealerIndex,
     pot: clampInt(result.pot, 0, 1e9, 0),
     deltas,
     payments,
@@ -164,21 +167,30 @@ function normalizeResult(result) {
   };
 }
 
-async function atomicWrite(file, data) {
-  const tmp = `${file}.tmp-${process.pid}-${crypto.randomBytes(4).toString('hex')}`;
-  await fs.promises.mkdir(path.dirname(file), { recursive: true });
-  try {
-    await fs.promises.writeFile(tmp, data, { mode: 0o600 });
-    await fs.promises.rename(tmp, file);
-  } catch (err) {
-    fs.promises.unlink(tmp).catch(() => {});
-    throw err;
-  }
+const writes = createWriteQueue();
+let stateSaveFailed = false;
+let shuttingDown = false;
+
+function queueWrite(work) {
+  if (shuttingDown) throw new HttpError(503, '服务正在退出，本次操作未执行', 'SHUTTING_DOWN');
+  return writes.run(work);
 }
 
-function freshState() {
+function writeJson(file, value, errorCode, message) {
+  return atomicWrite(file, JSON.stringify(value, null, 2)).catch((cause) => {
+    throw new HttpError(503, message, errorCode, { cause });
+  });
+}
+
+function freshState(reserved = new Set()) {
+  const taken = new Set(reserved);
+  const players = DEFAULT_PLAYERS.map((p) => {
+    const id = newPlayerId(taken);
+    taken.add(id);
+    return { ...p, waits: [], id, riichi: false, avatar: null };
+  });
   return {
-    players: DEFAULT_PLAYERS.map((p) => ({ ...p, id: newPlayerId(), riichi: false, avatar: null })),
+    players,
     dealerIndex: 0,
     roundWind: 'E',
     roundNum: 1,
@@ -187,7 +199,9 @@ function freshState() {
     doras: [],
     doraStamp: 0,
     logo: null,
+    handId: newHandId(),
     autoClear: AUTO_CLEAR_MS,
+    clearAt: 0,
     result: null,
     resultStamp: 0,
     finished: false,
@@ -195,14 +209,11 @@ function freshState() {
   };
 }
 
-function normalizeState(src, fallback) {
-  if (!isRecord(src)) return fallback || freshState();
-  const base = freshState();
-  const playersOk = Array.isArray(src.players) && src.players.length === 4;
-  if (!playersOk) return fallback || freshState();
+function normalizeState(src, reserved = new Set()) {
+  const players = src.players.map(normalizePlayer);
+  const ids = recoverIds(players.map((p) => p.id), isRecordId, newPlayerId, reserved);
   const st = {
-    ...base,
-    players: src.players.map((p, i) => normalizePlayer(p, i)),
+    players: players.map((p, i) => ({ ...p, id: ids[i] })),
     dealerIndex: clampInt(src.dealerIndex, 0, 3, 0),
     roundWind: ['E', 'S'].includes(src.roundWind) ? src.roundWind : 'E',
     roundNum: clampInt(src.roundNum, 1, 4, 1),
@@ -210,44 +221,47 @@ function normalizeState(src, fallback) {
     kyoutaku: clampInt(src.kyoutaku, 0, 10000, 0),
     autoClear: clampInt(src.autoClear, 0, 60000, AUTO_CLEAR_MS),
     logo: safeUploadUrl(src.logo),
+    handId: typeof src.handId === 'string' && HAND_ID_RE.test(src.handId) ? src.handId : newHandId(),
+    clearAt: clampInt(src.clearAt, 0, Number.MAX_SAFE_INTEGER, 0),
     result: normalizeResult(src.result),
     resultStamp: clampInt(src.resultStamp, 0, Number.MAX_SAFE_INTEGER, 0),
     doraStamp: clampInt(src.doraStamp, 0, Number.MAX_SAFE_INTEGER, 0),
     finished: !!src.finished,
   };
+  if (!st.result || st.autoClear === 0) st.clearAt = 0;
+  else if (!Object.hasOwn(src, 'clearAt')) st.clearAt = st.resultStamp + st.autoClear;
+  else st.clearAt = Math.min(st.clearAt, Date.now() + 60000);
   const rawDoras = Array.isArray(src.doras) ? src.doras : (src.dora ? [src.dora] : []);
   st.doras = rawDoras.filter(isTile).slice(0, 5);
   st.seatWinds = seatWindsFor(st.dealerIndex);
   return st;
 }
 
-let state = loadState();
-
 /* ---------- 选手库（本地 roster.json） ---------- */
 function normalizeRoster(src) {
   const r = isRecord(src) ? src : {};
-  const safeId = (id, prefix) => (/^[A-Za-z0-9_-]{1,40}$/.test(String(id || ''))
-    ? String(id)
-    : prefix + Date.now().toString(36) + crypto.randomBytes(2).toString('hex'));
-  const players = (Array.isArray(r.players) ? r.players : []).slice(0, 500).map((p) => ({
-    id: safeId(p && p.id, 'p'),
+  const rawPlayers = (Array.isArray(r.players) ? r.players : []).slice(0, MAX_ROSTER_PLAYERS);
+  const playerIds = recoverIds(rawPlayers.map((p) => p && p.id), isRecordId, (taken) => newRecordId('p', taken));
+  const players = rawPlayers.map((p, i) => ({
+    id: playerIds[i],
     name: cleanText(p && p.name, MAX_TEXT_NAME),
     team: cleanText(p && p.team, MAX_TEXT_TEAM),
     avatar: safeUploadUrl(p && p.avatar),
     color: COLOR_RE.test(String((p && p.color) || '')) ? String(p.color) : null,
   }));
-  const playerIds = new Set(players.map((p) => p.id));
-  const lineups = (Array.isArray(r.lineups) ? r.lineups : []).slice(0, 300).map((l) => ({
-    id: safeId(l && l.id, 'l'),
+  const knownPlayers = new Set(playerIds);
+  const lineupsRaw = (Array.isArray(r.lineups) ? r.lineups : []).slice(0, MAX_ROSTER_RECORDS);
+  const lineupIds = recoverIds(lineupsRaw.map((l) => l && l.id), isRecordId, (taken) => newRecordId('l', taken), knownPlayers);
+  const lineups = lineupsRaw.map((l, i) => ({
+    id: lineupIds[i],
     name: cleanText(l && l.name, MAX_TEXT_TEAM) || '未命名阵容',
-    ids: Array.from({ length: 4 }, (_, i) => {
-      const id = Array.isArray(l && l.ids) ? l.ids[i] : null;
-      return playerIds.has(id) ? id : null;
-    }),
+    ids: lineupSeatIds(l && l.ids, knownPlayers),
     at: clampInt(l && l.at, 0, Number.MAX_SAFE_INTEGER, 0),
   }));
-  const presets = (Array.isArray(r.presets) ? r.presets : []).slice(0, 300).map((g) => ({
-    id: safeId(g && g.id, 'g'),
+  const presetsRaw = (Array.isArray(r.presets) ? r.presets : []).slice(0, MAX_ROSTER_RECORDS);
+  const presetIds = recoverIds(presetsRaw.map((g) => g && g.id), isRecordId, (taken) => newRecordId('g', taken), [...knownPlayers, ...lineupIds]);
+  const presets = presetsRaw.map((g, i) => ({
+    id: presetIds[i],
     name: cleanText(g && g.name, MAX_TEXT_TEAM) || '未命名场况',
     roundWind: ['E', 'S'].includes(g && g.roundWind) ? g.roundWind : 'E',
     roundNum: clampInt(g && g.roundNum, 1, 4, 1),
@@ -259,55 +273,52 @@ function normalizeRoster(src) {
   return { players, lineups, presets };
 }
 
-function loadRoster() {
-  try {
-    return normalizeRoster(JSON.parse(fs.readFileSync(ROSTER_FILE, 'utf8')));
-  } catch (e) {
-    return { players: [], lineups: [], presets: [] };
-  }
-}
-let roster = loadRoster();
-
-/* 旧记录没有 color 字段时按顺序回填，保证调出来的选手带颜色 */
 const ROSTER_COLORS = ['#8CB63C', '#E8558E', '#1BA8A0', '#F0A32A', '#2C7BC0', '#8B5CF6', '#E24B4A', '#E8C15A'];
-let rosterWrite = Promise.resolve();
+const startupIdRepairs = [];
 
-(function migrateRosterColors() {
-  let touched = false;
-  roster.players.forEach((p, i) => {
-    if (!p.color) {
-      p.color = ROSTER_COLORS[i % ROSTER_COLORS.length];
-      touched = true;
+function stageIdRepairs(file, raw, normalized, keys) {
+  const repaired = {};
+  for (const key of keys) {
+    if (!Array.isArray(raw[key])) continue;
+    for (const [i, { id }] of normalized[key].entries()) {
+      const previous = raw[key][i];
+      if (previous?.id === id) continue;
+      repaired[key] ??= raw[key].slice();
+      repaired[key][i] = { ...(isRecord(previous) ? previous : {}), id };
     }
-  });
-  if (touched) saveRoster().catch((e) => console.error('[roster] save failed:', e.message));
-})();
-
-function saveRoster() {
-  const json = JSON.stringify(roster, null, 2);
-  rosterWrite = rosterWrite
-    .catch(() => {})
-    .then(() => atomicWrite(ROSTER_FILE, json))
-    .catch((e) => console.error('[roster] save failed:', e.message));
-  return rosterWrite;
+  }
+  // 仅修补标识，不把读取时的其他默认值写回旧格式数据。
+  if (Object.keys(repaired).length) startupIdRepairs.push([file, { ...raw, ...repaired }]);
 }
 
-async function rosterAvatar(url, id) {
+function loadRoster() {
+  const raw = loadJson(ROSTER_FILE, {});
+  if (!isRecord(raw)) throw new Error('roster.json 格式无效，原文件未被覆盖。');
+  const loaded = normalizeRoster(raw);
+  stageIdRepairs(ROSTER_FILE, raw, loaded, ['players', 'lineups', 'presets']);
+  loaded.players.forEach((p, i) => {
+    if (!p.color) p.color = ROSTER_COLORS[i % ROSTER_COLORS.length];
+  });
+  return loaded;
+}
+
+let roster = loadRoster();
+let state = loadState();
+
+async function commitRoster(candidate) {
+  await writeJson(ROSTER_FILE, candidate, 'ROSTER_SAVE_FAILED', '选手库写入失败，本次修改未应用');
+  roster = candidate;
+}
+
+async function rosterAvatar(url) {
   const safe = safeUploadUrl(url);
-  if (!safe || !ROSTER_ID_RE.test(String(id))) return null;
-  const name = path.basename(safe);
-  if (name.startsWith('roster-')) return safe;
-  const ext = path.extname(name).toLowerCase();
-  if (!IMAGE_EXT_RE.test(ext)) return null;
-  const src = path.join(UPLOADS, name);
-  if (path.dirname(src) !== UPLOADS) return null;
+  if (!safe) return null;
   try {
-    await fs.promises.access(src, fs.constants.R_OK);
-    const dstName = `roster-${id}${ext}`;
-    await fs.promises.copyFile(src, path.join(UPLOADS, dstName));
-    return '/uploads/' + dstName;
-  } catch (e) {
-    return null;
+    const file = path.join(UPLOADS, path.basename(safe));
+    if (!(await fs.promises.stat(file)).isFile()) throw new Error('not a file');
+    return safe; // 上传版本只读，共用引用；旧格式文件也不再覆盖或删除。
+  } catch (cause) {
+    throw new HttpError(422, '找不到选手头像原图，本次修改未应用', 'AVATAR_UNAVAILABLE', { cause });
   }
 }
 /* ---------- 撤销栈 ----------
@@ -321,27 +332,52 @@ async function rosterAvatar(url, id) {
 const history = [];
 let historyBytes = 0;
 let lastGroup = null;
-let saveTimer = null;
-let stateWrite = Promise.resolve();
 
 function loadState() {
-  try {
-    const raw = fs.readFileSync(STATE_FILE, 'utf8');
-    return normalizeState(JSON.parse(raw), freshState());
-  } catch (e) {
-    return freshState();
+  const raw = loadJson(STATE_FILE, undefined);
+  const reserved = new Set(roster.players.map((player) => player.id));
+  if (raw === undefined) return freshState(reserved);
+  if (!isRecord(raw) || !Array.isArray(raw.players) || raw.players.length !== 4) {
+    throw new Error('state.json 格式无效，原文件未被覆盖。');
   }
+  const loaded = normalizeState(raw, reserved);
+  stageIdRepairs(STATE_FILE, raw, loaded, ['players']);
+  return loaded;
 }
 
-function persist() {
-  clearTimeout(saveTimer);
-  saveTimer = setTimeout(() => {
-    const json = JSON.stringify(state, null, 2);
-    stateWrite = stateWrite
-      .catch(() => {})
-      .then(() => atomicWrite(STATE_FILE, json))
-      .catch((err) => console.error('[state] save failed:', err.message));
-  }, 250);
+function stateForClient() {
+  return { ...state, persistence: stateSaveFailed ? 'error' : 'ok' };
+}
+
+function overlayStateForClient() {
+  const { handId, players, persistence, ...display } = stateForClient();
+  return { ...display, players: players.map(({ id, ...player }) => player) };
+}
+
+function displayedImageUrls() {
+  return [state.logo, ...state.players.map((player) => player.avatar)];
+}
+
+async function commitState(candidate, historyChange) {
+  candidate.seatWinds = seatWindsFor(candidate.dealerIndex);
+  try {
+    await writeJson(STATE_FILE, candidate, 'STATE_SAVE_FAILED', '对局写入失败，本次操作未应用；请检查存储后重试');
+  } catch (err) {
+    if (!stateSaveFailed) {
+      stateSaveFailed = true;
+      feed.broadcast(); // 只发布上次保存的局面和错误状态，而不是候选局面。
+    }
+    throw err;
+  }
+  state = candidate;
+  stateSaveFailed = false;
+  if (historyChange) {
+    if (historyChange.undo) popSnapshot();
+    if (historyChange.snapshot) pushSnapshot(historyChange.snapshot);
+    lastGroup = historyChange.group;
+  }
+  scheduleAutoClear();
+  feed.broadcast();
 }
 
 /* ---------- 结算自动清屏 ----------
@@ -357,42 +393,45 @@ function cancelAutoClear() {
 
 function scheduleAutoClear() {
   cancelAutoClear();
-  const ms = Number(state.autoClear) || 0;
-  if (!state.result || ms <= 0) return;
+  const deadline = state.clearAt;
   const stamp = state.resultStamp;
-  autoClearTimer = setTimeout(() => {
+  if (!state.result || deadline === 0 || shuttingDown) return;
+  const clear = async () => {
     autoClearTimer = null;
-    // 计时期间画面已被换掉（新结算 / 清屏 / 撤销）就不要再动
-    if (!state.result || state.resultStamp !== stamp) return;
-    state.result = null;
-    // 本手收尾：与手动清屏一致清掉宝牌
-    clearHandDoras();
-    refresh();
-  }, ms);
+    try {
+      await queueWrite(async () => {
+        if (!state.result || state.clearAt !== deadline || state.resultStamp !== stamp) return;
+        const candidate = structuredClone(state);
+        actions.clearResult(candidate);
+        await commitState(candidate);
+      });
+    } catch (err) {
+      if (shuttingDown) return;
+      console.error('[state] 自动清屏未保存:', err.cause || err);
+      if (state.result && state.clearAt === deadline && state.resultStamp === stamp && !autoClearTimer) {
+        autoClearTimer = setTimeout(clear, 5000);
+      }
+    }
+  };
+  autoClearTimer = setTimeout(clear, Math.max(0, deadline - Date.now()));
 }
 
-function trimHistory() {
+function makeSnapshot(label, json) {
+  const bytes = Buffer.byteLength(json);
+  return bytes <= MAX_HISTORY_BYTES ? { label: cleanText(label, 60), json, bytes } : null;
+}
+
+function pushSnapshot(entry) {
+  history.push(entry);
+  historyBytes += entry.bytes;
   while (history.length > MAX_HISTORY_STEPS || historyBytes > MAX_HISTORY_BYTES) {
-    const old = history.shift();
-    if (!old) break;
-    historyBytes -= Buffer.byteLength(old.json);
+    historyBytes -= history.shift().bytes;
   }
 }
 
-function snapshot(label) {
-  const json = JSON.stringify(state);
-  const bytes = Buffer.byteLength(json);
-  if (bytes > MAX_HISTORY_BYTES) return false;
-  history.push({ label: cleanText(label, 60), json });
-  historyBytes += bytes;
-  trimHistory();
-  return true;
-}
-
-function discardSnapshot(took) {
-  if (!took) return;
-  const last = history.pop();
-  if (last) historyBytes = Math.max(0, historyBytes - Buffer.byteLength(last.json));
+function popSnapshot() {
+  const previous = history.pop();
+  historyBytes -= previous.bytes;
 }
 
 /* 撤销点在面板上的名字：前端可用 payload.label 覆盖，否则用这张表 */
@@ -426,58 +465,27 @@ function seatWindsFor(dealerIndex) {
   return out;
 }
 
-function refresh() {
-  state.seatWinds = seatWindsFor(state.dealerIndex);
-  persist();
-  broadcast();
-}
-
-function clearHandDoras() {
+function clearHandDoras(state) {
   state.doras = [];
   state.doraStamp = Date.now();
 }
 
 // ---------- SSE ----------
-const clients = new Set();
-
-function broadcast() {
-  const payload = `data: ${JSON.stringify(state)}\n\n`;
-  const bytes = Buffer.byteLength(payload);
-  for (const res of clients) {
-    if (res.destroyed || res.writableEnded) {
-      clients.delete(res);
-      continue;
-    }
-    /* 慢客户端不允许无限堆积内存：超过 1 MB 未发送就断开，页面会自动重连。 */
-    if (res.writableLength + bytes > MAX_SSE_BUFFER) {
-      clients.delete(res);
-      res.destroy();
-      continue;
-    }
-    try {
-      res.write(payload);
-    } catch (e) {
-      clients.delete(res);
-      res.destroy();
-    }
-  }
-}
+const feed = createStateFeed({ getState: (panel) => panel ? stateForClient() : overlayStateForClient() });
 
 // ---------- actions ----------
-const RED = '#E24B4A';
 
-function rotateDealer() {
-  state.dealerIndex = (state.dealerIndex + 1) % 4;
-  state.roundNum += 1;
-  if (state.roundNum > 4) {
-    state.roundNum = 1;
-    if (state.roundWind === 'E') state.roundWind = 'S';
-    else state.finished = true;
-  }
+function rotateDealer(state) {
+  const next = advanceRound(state);
+  state.roundWind = next.roundWind;
+  state.roundNum = next.roundNum;
+  state.dealerIndex = next.dealerIndex;
+  state.finished = next.finished;
 }
 
+// 动作只修改调用方提供的候选对象，不读取或写入全局对局状态。
 const actions = {
-  init(p) {
+  init(state, p) {
     if (Array.isArray(p.players)) {
       p.players.slice(0, 4).forEach((pl, i) => {
         if (!isRecord(pl)) return;
@@ -487,20 +495,39 @@ const actions = {
         if (pl.color !== undefined) {
           cur.color = pl.color === null || pl.color === '' ? null : (COLOR_RE.test(String(pl.color)) ? String(pl.color) : cur.color);
         }
-        if (PLAYER_ID_RE.test(String(pl.id || ''))) cur.id = String(pl.id);
+        if (pl.id !== undefined) {
+          if (!isRecordId(pl.id) || (!PLAYER_ID_RE.test(pl.id) && !roster.players.some((entry) => entry.id === pl.id))) {
+            throw new HttpError(422, '选手标识无效', 'INVALID_PLAYER_ID');
+          }
+          cur.id = pl.id;
+        }
         if (pl.score !== undefined) cur.score = safeScore(pl.score, cur.score);
+        if (pl.avatar !== undefined) cur.avatar = safeUploadUrl(pl.avatar);
       });
+      const occupied = new Map();
+      for (const [seat, player] of state.players.entries()) {
+        const other = occupied.get(player.id);
+        if (other !== undefined) {
+          throw new HttpError(422, `同一选手不能同时占用 ${other + 1} 号位和 ${seat + 1} 号位，本次调整未应用`, 'DUPLICATE_PLAYER_ID');
+        }
+        occupied.set(player.id, seat);
+      }
     }
-    if (['E', 'S'].includes(p.roundWind)) state.roundWind = p.roundWind;
-    if (Number.isInteger(p.roundNum)) state.roundNum = clampInt(p.roundNum, 1, 4, state.roundNum);
-    if (Number.isInteger(p.dealerIndex)) state.dealerIndex = ((p.dealerIndex % 4) + 4) % 4;
-    if (Number.isInteger(p.honba)) state.honba = clampInt(p.honba, 0, 10000, state.honba);
+    const roundWind = ['E', 'S'].includes(p.roundWind) ? p.roundWind : state.roundWind;
+    const roundNum = Number.isInteger(p.roundNum) ? clampInt(p.roundNum, 1, 4, state.roundNum) : state.roundNum;
+    const dealerIndex = Number.isInteger(p.dealerIndex) ? ((p.dealerIndex % 4) + 4) % 4 : state.dealerIndex;
+    const changedRound = roundWind !== state.roundWind || roundNum !== state.roundNum || dealerIndex !== state.dealerIndex;
+    Object.assign(state, { roundWind, roundNum, dealerIndex });
+    if (Number.isInteger(p.honba)) state.honba = clampInt(p.honba, 0, MAX_HONBA, state.honba);
     if (Number.isInteger(p.kyoutaku)) state.kyoutaku = clampInt(p.kyoutaku, 0, 10000, state.kyoutaku);
-    state.finished = false;
-    state.result = null;
+    if (changedRound) {
+      state.finished = false;
+      actions.clearResult(state);
+      state.handId = newHandId();
+    }
   },
 
-  applyPreset(p) {
+  applyPreset(state, p) {
     const pre = (roster.presets || []).find((x) => x.id === p.id);
     if (!pre) return 'no such preset';
     state.roundWind = ['E', 'S'].includes(pre.roundWind) ? pre.roundWind : state.roundWind;
@@ -517,7 +544,7 @@ const actions = {
     state.finished = false;
   },
 
-  score(p) {
+  score(state, p) {
     const i = clampInt(p.index, 0, 3, -1);
     const pl = state.players[i];
     if (!pl) return 'no such seat';
@@ -525,13 +552,13 @@ const actions = {
     pl.score = safeScore(pl.score + delta, pl.score);
   },
 
-  setScore(p) {
+  setScore(state, p) {
     const i = clampInt(p.index, 0, 3, -1);
     if (!state.players[i]) return 'no such seat';
     state.players[i].score = safeScore(p.value, 0);
   },
 
-  riichi(p) {
+  riichi(state, p) {
     const pl = state.players[clampInt(p.index, 0, 3, -1)];
     if (!pl) return 'no such seat';
     if (pl.riichi) return;
@@ -540,7 +567,7 @@ const actions = {
     state.kyoutaku = clampInt(state.kyoutaku + 1, 0, 10000, 0);
   },
 
-  unriichi(p) {
+  unriichi(state, p) {
     const pl = state.players[clampInt(p.index, 0, 3, -1)];
     if (!pl || !pl.riichi) return;
     pl.riichi = false;
@@ -548,7 +575,7 @@ const actions = {
     state.kyoutaku = Math.max(0, state.kyoutaku - 1);
   },
 
-  doraAdd(p) {
+  doraAdd(state, p) {
     if (!isTile(p.tile)) return 'invalid tile';
     if (!Array.isArray(state.doras)) state.doras = [];
     if (state.doras.length >= 5) return 'dora limit';
@@ -560,7 +587,7 @@ const actions = {
     state.doraStamp = Date.now();
   },
 
-  doraRemove(p) {
+  doraRemove(state, p) {
     const i = clampInt(p.index, 0, 4, -1);
     if (i >= 0 && state.doras && state.doras[i]) {
       state.doras.splice(i, 1);
@@ -568,18 +595,17 @@ const actions = {
     }
   },
 
-  doraClear() {
-    state.doras = [];
-    state.doraStamp = Date.now();
+  doraClear(state) {
+    clearHandDoras(state);
   },
 
-  dora(p) {
+  dora(state, p) {
     state.doras = isTile(p.tile) ? [p.tile] : [];
     state.doraStamp = Date.now();
   },
 
   // 听牌：只存牌种（不含赤），最多 34 种
-  setWaits(p) {
+  setWaits(state, p) {
     const pl = state.players[clampInt(p.index, 0, 3, -1)];
     if (!pl) return 'no such seat';
     const list = Array.isArray(p.waits) ? p.waits : [];
@@ -588,29 +614,29 @@ const actions = {
       .slice(0, 34);
   },
 
-  setAvatar(p) {
+  setAvatar(state, p) {
     const pl = state.players[clampInt(p.index, 0, 3, -1)];
     if (pl) pl.avatar = safeUploadUrl(p.url);
   },
 
-  setLogo(p) {
+  setLogo(state, p) {
     state.logo = safeUploadUrl(p.url);
   },
 
-  honba(p) {
+  honba(state, p) {
     state.honba = clampInt(p.value, 0, 10000, state.honba);
   },
 
-  kyoutaku(p) {
+  kyoutaku(state, p) {
     state.kyoutaku = clampInt(p.value, 0, 10000, state.kyoutaku);
   },
 
-  nextHand(p) {
+  nextHand(state, p) {
     if (p.repeat) {
-      state.honba += 1;
+      state.honba = Math.min(MAX_HONBA, state.honba + 1);
     } else {
       state.honba = 0;
-      rotateDealer();
+      rotateDealer(state);
     }
     state.players.forEach((pl) => {
       pl.riichi = false;
@@ -620,102 +646,30 @@ const actions = {
     state.result = null;
   },
 
-  win(p) {
-    const winner = clampInt(p.winner, 0, 3, -1);
-    const from = clampInt(p.from, 0, 3, -1);
-    const isTsumo = !!p.isTsumo;
-    if (!state.players[winner]) return 'no such seat';
-    if (!isTsumo && (!state.players[from] || from === winner)) return 'no such discarder';
-    const han = clampInt(p.han, 0, 100, 0);
-    const fu = clampInt(p.fu, 20, 200, 30);
-    const yakumanMultiplier = clampInt(p.yakumanMultiplier, 1, 20, 1);
-    const winTile = isTile(p.winTile) ? p.winTile : null;
-    if (winTile) {
-      // 指示牌已占满 4 张时，和了牌不能再是同一牌种（赤 5 与普通 5 同计）
-      const chk = TileCount.canSetWin({ doras: state.doras, tile: winTile });
-      if (!chk.ok) return 'tile limit: ' + TileCount.base(winTile);
-    }
-    const r = computeWin({
-      han,
-      fu,
-      winner,
-      dealerIndex: state.dealerIndex,
-      from,
-      isTsumo,
-      honba: state.honba,
-      yakuman: !!p.yakuman,
-      yakumanMultiplier,
-    });
-
-    const deltas = r.deltas.slice();
-    // 供托立直棒归和了者
-    const pot = state.kyoutaku * 1000;
-    if (pot > 0) {
-      deltas[winner] += pot;
-      state.kyoutaku = 0;
-    }
-    deltas.forEach((d, i) => (state.players[i].score = safeScore(state.players[i].score + d, state.players[i].score)));
-    // 和了即本手结束：立直与听牌一并清除
+  win(state, { result, deltas }) {
+    state.kyoutaku = 0;
+    deltas.forEach((d, i) => (state.players[i].score += d));
     state.players.forEach((pl) => {
       pl.riichi = false;
       pl.waits = [];
     });
+    state.result = result;
+    state.resultStamp = Math.max(Date.now(), state.resultStamp + 1);
+    state.clearAt = state.autoClear ? Date.now() + state.autoClear : 0;
 
-    const honbaAtWin = state.honba;
-    const dealerWon = winner === state.dealerIndex;
-    const yaku = Array.isArray(p.yaku)
-      ? p.yaku.slice(0, 30).map((x) => ({
-          name: cleanText(x && x.name, 30),
-          han: clampInt(x && x.han, 0, 100, 0),
-        }))
-      : [];
-
-    state.result = {
-      type: 'win',
-      winner,
-      from,
-      isTsumo,
-      han,
-      fu,
-      yaku,
-      winTile,
-      yakuman: !!p.yakuman,
-      yakumanMultiplier,
-      base: r.base,
-      limit: r.limit,
-      total: r.total,
-      honba: honbaAtWin,
-      dealerIndex: state.dealerIndex,
-      pot,
-      deltas,
-      payments: r.payments,
-      seatWind: state.seatWinds[winner],
-    };
-    state.resultStamp = Date.now();
-
-    // 亲家和了则连庄（本场+1），子家和了则亲家轮转、本场清零
-    if (dealerWon) {
-      state.honba = clampInt(honbaAtWin + 1, 0, 10000, 0);
+    if (result.isDealer) {
+      state.honba = Math.min(MAX_HONBA, state.honba + 1);
     } else {
       state.honba = 0;
-      rotateDealer();
+      rotateDealer(state);
     }
+    state.handId = newHandId();
   },
 
-  draw(p) {
-    const tenpai = Array.from({ length: 4 }, (_, i) => !!(Array.isArray(p.tenpai) && p.tenpai[i]));
-    const tenpaiCount = tenpai.filter(Boolean).length;
-    const notenCount = 4 - tenpaiCount;
-    const deltas = [0, 0, 0, 0];
-    if (tenpaiCount > 0 && notenCount > 0) {
-      const perNoten = Math.floor(3000 / notenCount / 100) * 100;
-      const perTenpai = Math.floor(3000 / tenpaiCount / 100) * 100;
-      for (let i = 0; i < 4; i++) {
-        if (tenpai[i]) deltas[i] += perTenpai;
-        else deltas[i] -= perNoten;
-      }
-    }
-    deltas.forEach((d, i) => (state.players[i].score = safeScore(state.players[i].score + d, state.players[i].score)));
+  draw(state, draw) {
+    const { tenpai, tenpaiCount, deltas, pot, potAwards } = draw;
+    if (pot > 0) state.kyoutaku = 0;
+    deltas.forEach((d, i) => (state.players[i].score += d));
     state.players.forEach((pl) => {
       pl.riichi = false;
       pl.waits = [];
@@ -730,50 +684,59 @@ const actions = {
       fu: 0,
       yaku: [],
       honba: state.honba,
+      pot,
+      potAwards,
     };
-    state.resultStamp = Date.now();
+    state.resultStamp = Math.max(Date.now(), state.resultStamp + 1);
+    state.clearAt = state.autoClear ? Date.now() + state.autoClear : 0;
 
-    // 亲家听牌则连庄（本场+1），否则亲家轮转、本场清零
-    const dealerTenpai = tenpai[state.dealerIndex];
-    if (dealerTenpai) {
-      state.honba = clampInt(state.honba + 1, 0, 10000, 0);
-    } else {
-      state.honba = 0;
-      rotateDealer();
-    }
-    state.doras = [];
+    // 任何未结束半庄的流局都累加本场；仅亲家未听时轮庄。
+    Object.assign(state, draw.next);
+    state.handId = newHandId();
+    clearHandDoras(state);
   },
 
-  autoClear(p) {
+  autoClear(state, p) {
     state.autoClear = clampInt(p.ms, 0, 60000, state.autoClear);
+    state.clearAt = state.result && state.autoClear ? Date.now() + state.autoClear : 0;
   },
 
-  clearResult() {
-    state.result = null;
-    // 清屏视为本手收尾：听牌与宝牌都归下一手重新录入
-    state.players.forEach((pl) => (pl.waits = []));
-    clearHandDoras();
+  clearResult(target) {
+    target.result = null;
+    target.clearAt = 0;
+    // 清屏不改变当前局标识；允许撤销回到当前局的未结算状态。
+    target.players.forEach((pl) => (pl.waits = []));
+    clearHandDoras(target);
   },
 
-  finish() {
+  finish(state) {
     state.finished = true;
   },
-
-  undo() {
-    const prev = history.pop();
-    if (!prev) return 'nothing to undo';
-    historyBytes = Math.max(0, historyBytes - Buffer.byteLength(prev.json));
-    state = normalizeState(JSON.parse(prev.json), freshState());
-    lastGroup = null;
-    broadcast();
-    persist();
-    return 'undone:' + prev.label;
-  },
-
-  reset() {
-    state = freshState();
-  },
 };
+
+function restoreSnapshot(entry, before) {
+  const candidate = JSON.parse(entry.json);
+  // 非换局编辑的撤销不改变局标识；换局撤销生成新标识，拒绝旧发布的重试。
+  if (candidate.handId !== before.handId) candidate.handId = newHandId();
+  candidate.autoClear = before.autoClear;
+  candidate.clearAt = candidate.result && before.autoClear
+    ? Math.min(candidate.clearAt || candidate.resultStamp + before.autoClear, Date.now() + 60000)
+    : 0;
+  return candidate;
+}
+
+function actionRejection(note) {
+  const text = String(note);
+  if (text === 'no such seat') return ['SEAT_NOT_FOUND', '座位不存在', 422];
+  if (text === 'no such discarder') return ['DISCARDER_INVALID', '放铳者无效', 422];
+  if (text === 'invalid tile') return ['INVALID_TILE', '牌面无效', 422];
+  if (text === 'dora limit') return ['DORA_LIMIT', '宝牌指示牌最多 5 张', 422];
+  if (text.startsWith('tile limit')) return ['TILE_LIMIT', '牌张数量超过 4 张上限', 422];
+  if (text === 'no such preset') return ['PRESET_NOT_FOUND', '场况预设不存在', 404];
+  if (text === 'nothing to undo') return ['NOTHING_TO_UNDO', '没有可撤销的操作', 409];
+  return ['ACTION_REJECTED', text, 422];
+}
+
 
 // ---------- server ----------
 const MIME = {
@@ -790,9 +753,10 @@ const MIME = {
 };
 
 class HttpError extends Error {
-  constructor(status, message) {
-    super(message);
+  constructor(status, message, code = `HTTP_${status}`, options) {
+    super(message, options);
     this.status = status;
+    this.code = code;
   }
 }
 
@@ -815,48 +779,24 @@ function sendJson(res, status, obj, extra) {
   res.end(JSON.stringify(obj));
 }
 
-function fail(res, status, message) {
+function fail(res, status, message, code = `HTTP_${status}`) {
   if (res.headersSent) {
     res.destroy();
     return;
   }
-  sendJson(res, status, { ok: false, error: message });
+  sendJson(res, status, { ok: false, code, error: message, requestId: res.getHeader('X-Request-Id') });
 }
 
-const LOOPBACK_BIND = ['127.0.0.1', 'localhost', '::1', '[::1]'].includes(String(HOST).toLowerCase());
-const EXTRA_ALLOWED_HOSTS = String(process.env.ALLOWED_HOSTS || '')
-  .split(',')
-  .map((h) => h.trim().toLowerCase())
-  .filter(Boolean);
+const { loopbackBind: LOOPBACK_BIND, panelOrigin: PANEL_ORIGIN } = accessPolicy;
 
-function hostAllowed(hostHeader) {
-  const host = String(hostHeader || '').toLowerCase();
-  if (!host) return false;
-  if (EXTRA_ALLOWED_HOSTS.length) {
-    const bare = host.replace(/:\d+$/, '');
-    if (EXTRA_ALLOWED_HOSTS.includes(host) || EXTRA_ALLOWED_HOSTS.includes(bare)) return true;
-  }
-  if (LOOPBACK_BIND) {
-    return ['localhost', '127.0.0.1', '[::1]'].some((name) =>
-      host === name || host === `${name}:${PORT}`);
-  }
-  /* 非回环绑定属于显式暴露，允许通过本机 IP / 域名访问；需自行加防火墙或反向代理鉴权。 */
-  return true;
-}
-
-function originAllowed(req) {
-  const origin = req.headers.origin;
-  if (!origin) return true;
-  try {
-    const u = new URL(origin);
-    return u.protocol === 'http:' && u.host.toLowerCase() === String(req.headers.host || '').toLowerCase();
-  } catch (e) {
-    return false;
-  }
-}
-
-function trustedWrite(req) {
-  return req.headers['x-zhibo-client'] === 'panel' && originAllowed(req);
+function servePanelOnly(res, access) {
+  if (access.panel) return true;
+  const status = access.challenge ? 401 : 403;
+  const code = access.challenge ? 'PANEL_AUTH_REQUIRED' : 'PANEL_FORBIDDEN';
+  const message = access.challenge ? '需要远程控制台凭据' : '该入口不提供控制台访问';
+  const headers = access.challenge ? { 'WWW-Authenticate': 'Basic realm="Zhibo Panel"' } : undefined;
+  sendJson(res, status, { ok: false, code, error: message, requestId: res.getHeader('X-Request-Id') }, headers);
+  return false;
 }
 
 const rateBuckets = new Map();
@@ -958,28 +898,22 @@ async function serveHtml(res, filePath) {
   res.end(body);
 }
 
-async function serveStatic(req, res, pathname) {
-  let decoded;
-  try {
-    decoded = decodeURIComponent(pathname);
-  } catch (e) {
-    res.writeHead(400);
-    res.end('bad path');
-    return;
-  }
-  if (decoded.includes('\0')) {
-    res.writeHead(400);
-    res.end('bad path');
-    return;
-  }
-
-  const isUpload = decoded === '/uploads' || decoded.startsWith('/uploads/');
+async function serveStatic(req, res, pathname, access) {
+  const isUpload = pathname.startsWith('/uploads/');
+  const rel = pathname.slice(isUpload ? '/uploads/'.length : 1);
   const baseDir = isUpload ? UPLOADS : PUBLIC;
-  let rel = isUpload ? decoded.slice('/uploads'.length).replace(/^\/+/, '') : decoded.replace(/^\/+/, '');
-  if (isUpload && (rel.includes('/') || rel.includes('\\') || !IMAGE_EXT_RE.test(path.extname(rel)))) {
-    res.writeHead(404);
-    res.end('404');
-    return;
+  if (isUpload) {
+    const asset = safeUploadUrl(pathname);
+    if (!asset || asset !== pathname) {
+      res.writeHead(404);
+      res.end('404');
+      return;
+    }
+    if (!access.panel && !displayedImageUrls().includes(asset)) {
+      res.writeHead(404, securityHeaders({ 'Cache-Control': 'no-store' }));
+      res.end('404');
+      return;
+    }
   }
   const filePath = path.resolve(baseDir, rel);
   const relative = path.relative(baseDir, filePath);
@@ -1012,9 +946,8 @@ async function serveStatic(req, res, pathname) {
   const etag = `W/"${stat.size.toString(16)}-${Math.floor(stat.mtimeMs).toString(16)}"`;
   const headers = securityHeaders({
     'Content-Type': MIME[ext] || 'application/octet-stream',
-    'Cache-Control': isUpload || pathname.startsWith('/assets/') || ext === '.js' || ext === '.css'
-      ? 'no-cache'
-      : 'no-store',
+    'Cache-Control': isUpload ? 'private, no-cache'
+      : pathname.startsWith('/assets/') || ext === '.js' || ext === '.css' ? 'no-cache' : 'no-store',
     ETag: etag,
   });
   if (req.headers['if-none-match'] === etag) {
@@ -1035,72 +968,229 @@ async function serveStatic(req, res, pathname) {
   stream.pipe(res);
 }
 
-async function handleRequest(req, res) {
-  if (!hostAllowed(req.headers.host)) {
-    fail(res, 403, 'host not allowed');
-    return;
+async function updateState(payload) {
+  const type = payload && payload.type;
+  if (type === 'undo') {
+    const previous = history.at(-1);
+    if (!previous) throw new HttpError(409, '没有可撤销的操作', 'NOTHING_TO_UNDO');
+    const candidate = restoreSnapshot(previous, state);
+    await commitState(candidate, { undo: true, group: null });
+    return { state: candidate, note: 'undone:' + previous.label };
   }
+  if (typeof type !== 'string' || (!Object.hasOwn(actions, type) && type !== 'reset')) {
+    throw new HttpError(400, '无法识别的操作', 'UNKNOWN_ACTION');
+  }
+  const input = isRecord(payload.payload) ? payload.payload : payload;
+  let prepared = input;
+  if (type === 'win') prepared = prepareWin(state, input);
+  else if (type === 'draw') prepared = prepareDraw(state, input);
+  else if (type === 'nextHand') {
+    requireOpenHand(state, input.handId);
+    if (typeof input.repeat !== 'boolean') throw new HttpError(422, '无效的连庄选项', 'INVALID_REPEAT');
+  }
+  const standalone = ['win', 'draw', 'nextHand', 'reset', 'clearResult', 'applyPreset'].includes(type);
+  const group = !standalone && typeof payload.group === 'string' ? cleanText(payload.group, 64) || null : null;
+  const reserved = type === 'reset' ? new Set([...roster.players, ...state.players].map((p) => p.id)) : null;
+  const candidate = type === 'reset' ? freshState(reserved) : structuredClone(state);
+  const note = type === 'reset' ? undefined : actions[type](candidate, prepared);
+  if (note) {
+    const [code, message, status] = actionRejection(note);
+    throw new HttpError(status, message, code);
+  }
+  if (type === 'nextHand' || type === 'applyPreset') {
+    candidate.handId = newHandId();
+    candidate.clearAt = 0;
+  }
+  const beforeJson = JSON.stringify(state);
+  const changed = beforeJson !== JSON.stringify(candidate);
+  if (!changed && !stateSaveFailed) return { state };
+  const label = typeof payload.label === 'string' ? payload.label : ACTION_LABELS[type] || '';
+  const historyChange = type === 'autoClear' || !changed ? null : {
+    group,
+    snapshot: group === null || group !== lastGroup ? makeSnapshot(label, beforeJson) : null,
+  };
+  if (historyChange && !historyChange.snapshot && (group === null || group !== lastGroup)) {
+    throw new HttpError(413, '撤销记录过大，本次操作未应用', 'HISTORY_TOO_LARGE');
+  }
+  await commitState(candidate, historyChange);
+  return { state: candidate };
+}
 
-  let url;
+async function storeImage(file, buffer) {
   try {
-    url = new URL(req.url, 'http://localhost');
-  } catch (e) {
-    fail(res, 400, 'bad url');
+    try {
+      const current = await fs.promises.readFile(file);
+      if (!current.equals(buffer)) throw new Error('image content does not match version');
+      return;
+    } catch (err) {
+      if (err.code !== 'ENOENT') throw err;
+    }
+    await atomicWrite(file, buffer);
+  } catch (cause) {
+    throw new HttpError(503, '图片写入失败，本次操作未应用', 'IMAGE_SAVE_FAILED', { cause });
+  }
+}
+
+async function updateImage({ kind, index, ext, buffer }) {
+  const logo = kind === 'logo';
+  const base = logo ? 'logo' : `avatar${index}`;
+  const file = `${base}-${crypto.createHash('sha256').update(buffer).digest('hex')}.${ext}`;
+  const url = `/uploads/${file}`;
+  await storeImage(path.join(UPLOADS, file), buffer);
+  const previous = logo ? state.logo : state.players[index].avatar;
+  if (url === previous && !stateSaveFailed) return url;
+  const candidate = structuredClone(state);
+  if (logo) candidate.logo = url;
+  else candidate.players[index].avatar = url;
+  await commitState(candidate, url === previous ? null : {
+    group: null,
+    snapshot: makeSnapshot(logo ? '更换标志' : '更换头像', JSON.stringify(state)),
+  });
+  return url;
+}
+
+async function updateRoster(action, p) {
+  const candidate = structuredClone(roster);
+  const { players, lineups, presets } = candidate;
+  const result = { ok: true, roster: candidate };
+  switch (action) {
+    case 'save-player': {
+      const name = cleanText(p.name, MAX_TEXT_NAME).trim();
+      if (!name) throw new HttpError(400, '请输入选手姓名', 'NAME_REQUIRED');
+      let id = String(p.id || '');
+      const i = players.findIndex((x) => x.id === id);
+      if (i < 0 && players.length >= MAX_ROSTER_PLAYERS) throw new HttpError(422, '选手库已达人数上限', 'ROSTER_LIMIT');
+      const currentIds = state.players.map((player) => player.id);
+      if (i < 0 && !PLAYER_ID_RE.test(id) && !currentIds.includes(id)) {
+        id = newPlayerId(new Set([...players.map((x) => x.id), ...currentIds]));
+      }
+      const rec = {
+        id, name,
+        team: cleanText(p.team, MAX_TEXT_TEAM).trim(),
+        avatar: p.avatar === undefined ? (players[i]?.avatar ?? null) : await rosterAvatar(p.avatar),
+        color: COLOR_RE.test(String(p.color || '')) ? String(p.color) : players[i]?.color || '#8CB63C',
+      };
+      if (i >= 0) players[i] = rec;
+      else players.push(rec);
+      result.player = rec;
+      break;
+    }
+    case 'delete-player': {
+      const id = String(p.id || '');
+      candidate.players = players.filter((x) => x.id !== id);
+      candidate.lineups = lineups.map((l) => ({ ...l, ids: l.ids.map((x) => x === id ? null : x) }));
+      break;
+    }
+    case 'save-lineup': {
+      const i = lineups.findIndex((x) => x.id === p.id);
+      if (i < 0 && lineups.length >= MAX_ROSTER_RECORDS) throw new HttpError(422, '阵容已达数量上限', 'ROSTER_LIMIT');
+      const ids = lineupSeatIds(p.ids, new Set(players.map((x) => x.id)));
+      if (!ids.some(Boolean)) throw new HttpError(422, '阵容中没有仍在库中的选手，请刷新选手库后重试', 'LINEUP_EMPTY');
+      if (Array.isArray(p.ids) && ids.some((id, k) => id === null && p.ids[k] != null)) {
+        throw new HttpError(422, '阵容包含已移除或重复的选手，本次保存未应用', 'LINEUP_INVALID');
+      }
+      const rec = {
+        id: i >= 0 ? lineups[i].id : newRecordId('l', new Set([...players, ...lineups, ...presets].map((x) => x.id))),
+        name: cleanText(p.name, MAX_TEXT_TEAM).trim() || '未命名阵容',
+        ids,
+        at: Date.now(),
+      };
+      if (i >= 0) lineups[i] = rec;
+      else lineups.unshift(rec);
+      result.lineup = rec;
+      break;
+    }
+    case 'save-preset': {
+      const name = cleanText(p.name, MAX_TEXT_TEAM).trim();
+      if (!name) throw new HttpError(400, '请输入预设名称', 'NAME_REQUIRED');
+      const i = presets.findIndex((x) => x.id === p.id);
+      if (i < 0 && presets.length >= MAX_ROSTER_RECORDS) throw new HttpError(422, '场况预设已达数量上限', 'ROSTER_LIMIT');
+      const rec = {
+        id: i >= 0 ? presets[i].id : newRecordId('g', new Set([...players.map((x) => x.id), ...lineups.map((x) => x.id), ...presets.map((x) => x.id)])), name,
+        roundWind: ['E', 'S'].includes(p.roundWind) ? p.roundWind : 'E',
+        roundNum: clampInt(p.roundNum, 1, 4, 1),
+        honba: clampInt(p.honba, 0, MAX_HONBA, 0),
+        kyoutaku: clampInt(p.kyoutaku, 0, 10000, 0),
+        dealerIndex: clampInt(p.dealerIndex, 0, 3, 0),
+        at: Date.now(),
+      };
+      if (i >= 0) presets[i] = rec;
+      else presets.unshift(rec);
+      result.preset = rec;
+      break;
+    }
+    case 'delete-preset':
+      candidate.presets = presets.filter((x) => x.id !== p.id);
+      break;
+    case 'delete-lineup':
+      candidate.lineups = lineups.filter((x) => x.id !== p.id);
+      break;
+    default:
+      throw new HttpError(400, '无法识别的选手库操作', 'UNKNOWN_ROSTER_ACTION');
+  }
+  await commitRoster(candidate);
+  return result;
+}
+
+async function handleRequest(req, res) {
+  if (shuttingDown) {
+    res.setHeader('Connection', 'close');
+    throw new HttpError(503, '服务正在退出，本次操作未执行', 'SHUTTING_DOWN');
+  }
+  const access = accessPolicy.requestAccess(req);
+  if (!access) {
+    fail(res, 403, '不允许访问该服务地址', 'HOST_NOT_ALLOWED');
     return;
   }
-  const pathname = url.pathname;
 
-  // SSE：仅允许同源页面订阅，限制连接数并隔离慢客户端。
-  if (pathname === '/events') {
-    if (!originAllowed(req)) {
-      fail(res, 403, 'origin not allowed');
-      return;
-    }
-    if (clients.size >= MAX_SSE_CLIENTS) {
-      fail(res, 503, 'too many event clients');
-      return;
-    }
-    res.writeHead(200, securityHeaders({
+  if (!req.url?.startsWith('/') || req.url.startsWith('//') || req.url.includes('\\')) {
+    throw new HttpError(400, '无效的请求路径', 'INVALID_PATH');
+  }
+  const url = new URL(req.url, 'http://localhost');
+  let pathname;
+  try {
+    pathname = decodeURIComponent(url.pathname);
+  } catch {
+    throw new HttpError(400, '无效的请求路径', 'INVALID_PATH');
+  }
+  if (/[\\\u0000-\u001f\u007f]/.test(pathname) || pathname.split('/').some((part) => part === '.' || part === '..')) {
+    throw new HttpError(400, '无效的请求路径', 'INVALID_PATH');
+  }
+  const isRead = req.method === 'GET' || req.method === 'HEAD';
+  const panelEvents = pathname === '/events' && url.searchParams.get('view') === 'panel';
+  const panelRoute = ['/', '/panel', '/panel.html', '/api/state', '/api/roster'].includes(pathname)
+    || pathname.startsWith('/api/roster/') || panelEvents
+    || (pathname.startsWith('/api/') && !isRead);
+  if ((pathname === '/events' || pathname.startsWith('/api/')) && !access.sameOrigin) {
+    fail(res, 403, '跨源请求被拒绝', 'ORIGIN_NOT_ALLOWED');
+    return;
+  }
+  if (panelRoute && !servePanelOnly(res, access)) return;
+
+  // SSE：图文层默认只收显示数据，控制台流另行验证授权。
+  if (pathname === '/events' && req.method === 'GET') {
+    if (!feed.subscribe(res, panelEvents, securityHeaders({
       'Content-Type': 'text/event-stream; charset=utf-8',
       'Cache-Control': 'no-cache, no-transform',
       Connection: 'keep-alive',
       'X-Accel-Buffering': 'no',
-    }));
-    res.write('retry: 1500\n\n');
-    res.write(`data: ${JSON.stringify(state)}\n\n`);
-    clients.add(res);
-    const ping = setInterval(() => {
-      if (res.destroyed || res.writableEnded) {
-        clearInterval(ping);
-        clients.delete(res);
-        return;
-      }
-      try {
-        res.write(': ping\n\n');
-      } catch (e) {
-        clearInterval(ping);
-        clients.delete(res);
-        res.destroy();
-      }
-    }, 15000);
-    req.on('close', () => {
-      clearInterval(ping);
-      clients.delete(res);
-    });
+    }))) {
+      fail(res, 503, 'too many event clients');
+    }
     return;
   }
 
   if (pathname === '/api/state' && req.method === 'GET') {
-    sendJson(res, 200, state);
+    sendJson(res, 200, stateForClient());
     return;
   }
 
   if (req.method === 'POST' && pathname.startsWith('/api/')) {
-    if (!trustedWrite(req)) {
-      fail(res, 403, 'cross-origin request rejected');
+    if (req.headers['x-zhibo-client'] !== 'panel') {
+      fail(res, 403, '缺少控制台请求标记', 'PANEL_CLIENT_REQUIRED');
       return;
     }
-    if (!String(req.headers['content-type'] || '').toLowerCase().startsWith('application/json')) {
+    if (String(req.headers['content-type'] || '').split(';', 1)[0].trim().toLowerCase() !== 'application/json') {
       fail(res, 415, 'application/json required');
       return;
     }
@@ -1112,65 +1202,24 @@ async function handleRequest(req, res) {
 
   if (pathname === '/api/preview' && req.method === 'POST') {
     const p = await readJsonBody(req, MAX_PREVIEW_BODY);
-    const winner = clampInt(p.winner, 0, 3, 0);
-    const from = clampInt(p.from, 0, 3, winner === 0 ? 1 : 0);
-    const r = computeWin({
-      han: clampInt(p.han, 0, 100, 0),
-      fu: clampInt(p.fu, 20, 200, 30),
-      winner,
-      dealerIndex: state.dealerIndex,
-      from,
-      isTsumo: !!p.isTsumo,
-      honba: state.honba,
-      yakuman: !!p.yakuman,
-      yakumanMultiplier: clampInt(p.yakumanMultiplier, 1, 20, 1),
-    });
-    const pot = state.kyoutaku * 1000;
-    const deltas = r.deltas.slice();
-    if (pot) deltas[winner] += pot;
-    sendJson(res, 200, { ok: true, result: r, deltas, pot });
+    sendJson(res, 200, { ok: true, ...prepareWin(state, p) });
     return;
   }
 
   if (pathname === '/api/upload' && req.method === 'POST') {
     const p = await readJsonBody(req, MAX_UPLOAD_BODY);
     const m = /^data:image\/(png|jpe?g|webp);base64,([A-Za-z0-9+/]+={0,2})$/.exec(String(p.dataUrl || ''));
-    if (!m) {
-      fail(res, 400, 'unsupported image');
-      return;
-    }
+    if (!m) throw new HttpError(400, '仅支持 PNG、JPEG 或 WebP 图片', 'INVALID_IMAGE');
     const ext = m[1] === 'jpeg' ? 'jpg' : m[1];
     const buffer = Buffer.from(m[2], 'base64');
     if (!buffer.length || buffer.length > 6 * 1024 * 1024 || !imageMatches(buffer, ext)) {
-      fail(res, 400, 'invalid image data');
-      return;
+      throw new HttpError(400, '图片格式或大小无效', 'INVALID_IMAGE');
     }
-    let base;
-    if (p.kind === 'logo') {
-      base = 'logo';
-    } else {
-      const index = clampInt(p.index, 0, 3, -1);
-      if (index < 0) {
-        fail(res, 400, 'invalid avatar seat');
-        return;
-      }
-      base = `avatar${index}`;
+    const { kind, index } = p;
+    if (kind !== 'logo' && (kind !== 'avatar' || !Number.isInteger(index) || index < 0 || index > 3)) {
+      throw new HttpError(400, '头像座位无效', 'INVALID_AVATAR_SEAT');
     }
-    const dir = UPLOADS;
-    await fs.promises.mkdir(dir, { recursive: true });
-    const entries = await fs.promises.readdir(dir);
-    await Promise.all(entries
-      .filter((f) => f.startsWith(base + '.'))
-      .map((f) => fs.promises.unlink(path.join(dir, f)).catch(() => {})));
-    const file = `${base}.${ext}`;
-    await atomicWrite(path.join(dir, file), buffer);
-    const url = `/uploads/${file}?v=${Date.now()}`;
-    // 上传同样是一个撤销点：撤销后回到上传前的头像 / 标志
-    snapshot(p.kind === 'logo' ? '更换标志' : '更换头像');
-    lastGroup = null;
-    if (p.kind === 'logo') state.logo = url;
-    else state.players[clampInt(p.index, 0, 3, 0)].avatar = url;
-    refresh();
+    const url = await queueWrite(() => updateImage({ kind, index, ext, buffer }));
     sendJson(res, 200, { ok: true, url });
     return;
   }
@@ -1183,176 +1232,47 @@ async function handleRequest(req, res) {
   if (pathname.startsWith('/api/roster/') && req.method === 'POST') {
     const p = await readJsonBody(req, MAX_ROSTER_BODY);
     const action = pathname.slice('/api/roster/'.length);
-
-    if (action === 'save-player') {
-      const name = cleanText(p.name, MAX_TEXT_NAME).trim();
-      if (!name) {
-        fail(res, 400, 'name required');
-        return;
-      }
-      let id = String(p.id || '');
-      const prev = roster.players.find((x) => x.id === id);
-      if (!prev && !PLAYER_ID_RE.test(id)) id = newPlayerId();
-      if (roster.players.some((x) => x.id === id && x !== prev)) id = newPlayerId();
-      const color = COLOR_RE.test(String(p.color || ''))
-        ? String(p.color)
-        : (prev && prev.color) || '#8CB63C';
-      const avatar = await rosterAvatar(p.avatar, id);
-      const rec = {
-        id,
-        name,
-        team: cleanText(p.team, MAX_TEXT_TEAM).trim(),
-        avatar,
-        color,
-      };
-      const i = roster.players.findIndex((x) => x.id === id);
-      if (i >= 0) roster.players[i] = rec;
-      else roster.players.push(rec);
-      await saveRoster();
-      sendJson(res, 200, { ok: true, player: rec, roster });
-      return;
-    }
-
-    if (action === 'delete-player') {
-      const victimId = String(p.id || '');
-      const victim = roster.players.find((x) => x.id === victimId);
-      if (victim) {
-        const safe = safeUploadUrl(victim.avatar);
-        const name = safe ? path.basename(safe) : '';
-        if (name.startsWith('roster-')) {
-          await fs.promises.unlink(path.join(UPLOADS, name)).catch(() => {});
-        }
-      }
-      roster.players = roster.players.filter((x) => x.id !== victimId);
-      roster.lineups = roster.lineups.map((l) => ({
-        ...l,
-        ids: (l.ids || []).map((x) => (x === victimId ? null : x)),
-      }));
-      await saveRoster();
-      sendJson(res, 200, { ok: true, roster });
-      return;
-    }
-
-    if (action === 'save-lineup') {
-      const name = cleanText(p.name, MAX_TEXT_TEAM).trim() || '未命名阵容';
-      const ids = Array.isArray(p.ids)
-        ? p.ids.slice(0, 4).map((id) => (roster.players.some((x) => x.id === id) ? id : null))
-        : [];
-      while (ids.length < 4) ids.push(null);
-      let id = String(p.id || '');
-      if (!roster.lineups.some((x) => x.id === id)) id = 'l' + Date.now().toString(36);
-      const rec = { id, name, ids, at: Date.now() };
-      const i = roster.lineups.findIndex((x) => x.id === rec.id);
-      if (i >= 0) roster.lineups[i] = rec;
-      else roster.lineups.unshift(rec);
-      await saveRoster();
-      sendJson(res, 200, { ok: true, lineup: rec, roster });
-      return;
-    }
-
-    if (action === 'save-preset') {
-      const name = cleanText(p.name, MAX_TEXT_TEAM).trim();
-      if (!name) {
-        fail(res, 400, 'name required');
-        return;
-      }
-      let id = String(p.id || '');
-      if (!roster.presets.some((x) => x.id === id)) id = 'g' + Date.now().toString(36);
-      const rec = {
-        id,
-        name,
-        roundWind: ['E', 'S'].includes(p.roundWind) ? p.roundWind : 'E',
-        roundNum: clampInt(p.roundNum, 1, 4, 1),
-        honba: clampInt(p.honba, 0, 10000, 0),
-        kyoutaku: clampInt(p.kyoutaku, 0, 10000, 0),
-        dealerIndex: clampInt(p.dealerIndex, 0, 3, 0),
-        at: Date.now(),
-      };
-      const i = roster.presets.findIndex((x) => x.id === rec.id);
-      if (i >= 0) roster.presets[i] = rec;
-      else roster.presets.unshift(rec);
-      await saveRoster();
-      sendJson(res, 200, { ok: true, preset: rec, roster });
-      return;
-    }
-
-    if (action === 'delete-preset') {
-      roster.presets = roster.presets.filter((x) => x.id !== p.id);
-      await saveRoster();
-      sendJson(res, 200, { ok: true, roster });
-      return;
-    }
-
-    if (action === 'delete-lineup') {
-      roster.lineups = roster.lineups.filter((x) => x.id !== p.id);
-      await saveRoster();
-      sendJson(res, 200, { ok: true, roster });
-      return;
-    }
-
-    fail(res, 400, 'unknown action');
+    const saved = await queueWrite(() => updateRoster(action, p));
+    sendJson(res, 200, saved);
     return;
   }
 
   if (pathname === '/api/action' && req.method === 'POST') {
     const payload = await readJsonBody(req, MAX_ACTION_BODY);
-    if (typeof payload.type !== 'string' || !Object.hasOwn(actions, payload.type)) {
-      fail(res, 400, 'unknown action');
-      return;
-    }
-    const type = payload.type;
-    const fn = actions[type];
-    /* 同一次操作里的多条请求共用一个 group：只在组内第一条请求前拍照。
-       撤销本身不产生撤销点，并且会把分组状态清掉，避免下一条请求漏拍。 */
-    const group = typeof payload.group === 'string' && payload.group ? cleanText(payload.group, 64) : null;
-    /* 撤销与偏好设置不产生撤销点 */
-    const skipHistory = type === 'undo' || type === 'autoClear';
-    let took = false;
-    /* 无 group 的动作各自成点；同一 group 只有第一条成点 */
-    if (!skipHistory && (group === null || group !== lastGroup)) {
-      took = snapshot(payload.label || ACTION_LABELS[type] || '');
-    }
-    lastGroup = type === 'undo' ? null : group;
-    let note;
-    try {
-      note = fn(isRecord(payload.payload) ? payload.payload : payload);
-    } catch (e) {
-      discardSnapshot(took);
-      lastGroup = null;
-      console.error('[action] failed:', e);
-      fail(res, 500, 'action failed');
-      return;
-    }
-    // 被规则拒绝的动作（返回原因字符串）不产生撤销点
-    if (took && typeof note === 'string' && note) {
-      discardSnapshot(true);
-      lastGroup = null;
-    }
-    refresh();
-    /* 新的结算重新计时；其余会换画面的操作把计时器作废 */
-    if (type === 'win' || type === 'draw') scheduleAutoClear();
-    else if (type === 'autoClear') scheduleAutoClear();
-    else if (['undo', 'clearResult', 'nextHand', 'reset', 'applyPreset'].includes(type)) cancelAutoClear();
-    sendJson(res, 200, { ok: true, note, state });
+    const { state: saved, note } = await queueWrite(() => updateState(payload));
+    sendJson(res, 200, { ok: true, note, state: saved });
     return;
   }
 
-  // static
-  if (pathname === '/favicon.ico') {
-    await serveStatic(req, res, '/assets/favicon.svg');
+  if (!isRead) {
+    sendJson(res, 405, { ok: false, code: 'METHOD_NOT_ALLOWED', error: '不支持此请求方法', requestId: res.getHeader('X-Request-Id') }, { Allow: 'GET, HEAD' });
     return;
   }
+  if (pathname.startsWith('/api/') || pathname === '/events') {
+    fail(res, 404, '接口不存在', 'NOT_FOUND');
+    return;
+  }
+  // 静态资源使用明确路由前缀，不从平台文件名推导控制台权限。
   let target = pathname;
-  if (pathname === '/' || pathname === '/panel') target = '/panel.html';
-  else if (pathname === '/overlay') target = '/overlay.html';
-  await serveStatic(req, res, target);
+  if (pathname === '/' || pathname === '/panel' || pathname === '/panel.html') target = '/panel.html';
+  else if (pathname === '/overlay' || pathname === '/overlay.html') target = '/overlay.html';
+  else if (pathname === '/favicon.ico') target = '/assets/favicon.svg';
+  else if (pathname === '/circle-mask/' || pathname === '/circle-mask/index.html') target = '/circle-mask/index.html';
+  else if (!/^\/(?:assets|css|js|uploads)\/[A-Za-z0-9_-][A-Za-z0-9_./-]*\.(?:js|css|png|jpe?g|webp|svg|ico)$/.test(pathname)) {
+    fail(res, 404, '资源不存在', 'NOT_FOUND');
+    return;
+  }
+  await serveStatic(req, res, target, access);
 }
 
 const server = http.createServer((req, res) => {
+  const requestId = crypto.randomUUID();
+  res.setHeader('X-Request-Id', requestId);
   handleRequest(req, res).catch((err) => {
-    const status = err instanceof HttpError ? err.status : 500;
-    if (status >= 500) console.error('[http] request failed:', err);
-    fail(res, status, status >= 500 ? 'internal error' : err.message);
+    const known = err instanceof HttpError || err instanceof SettlementError;
+    const status = known ? err.status : 500;
+    if (status >= 500) console.error(`[http] ${requestId}:`, err);
+    fail(res, status, known ? err.message : '服务出错，本次操作未确认', known ? err.code : 'INTERNAL_ERROR');
   });
 });
 server.requestTimeout = 30000;
@@ -1364,14 +1284,49 @@ server.on('clientError', (err, socket) => {
   if (!socket.destroyed) socket.end('HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n');
 });
 
-server.listen(PORT, HOST, () => {
-  console.log(`\n  日麻直播记谱系统已启动`);
-  console.log(`  监听:    ${HOST}:${PORT}`);
-  console.log(`  控制台:  http://localhost:${PORT}/panel`);
-  console.log(`  图文层:  http://localhost:${PORT}/overlay   (OBS 浏览器源)`);
-  console.log(`  预览模式: http://localhost:${PORT}/overlay?demo=1\n`);
-  if (!LOOPBACK_BIND) {
-    console.warn('  [安全提示] 当前监听非回环地址，任何能访问该端口的人都可以修改对局数据。');
-    console.warn('  请仅在可信局域网使用，并在防火墙/反向代理层增加认证。\n');
+function shutdown() {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  cancelAutoClear();
+  const closed = new Promise((resolve) => server.close(resolve));
+  feed.close();
+  // 先允许已入队操作完成和回执，再给仍占用连接的客户端留有限时间。
+  void writes.idle().then(async () => {
+    server.closeIdleConnections?.();
+    const timer = setTimeout(() => server.closeAllConnections?.(), 5000);
+    try { await closed; } finally { clearTimeout(timer); }
+  }).catch((err) => {
+    console.error('[server] 正常退出失败:', err);
+    process.exitCode = 1;
+  });
+}
+
+process.on('SIGINT', shutdown);
+process.on('SIGTERM', shutdown);
+
+async function start() {
+  for (const [file, repaired] of startupIdRepairs) {
+    await writeJson(file, repaired, 'ID_REPAIR_FAILED', `无法保存 ${path.basename(file)} 的标识修复，服务未启动`);
   }
+  startupIdRepairs.length = 0;
+  if (shuttingDown) return;
+  server.listen(PORT, HOST, () => {
+    console.log(`\n  日麻直播记谱系统已启动`);
+    const bind = HOST.includes(':') ? `[${HOST}]` : HOST;
+    console.log(`  监听:    ${bind}:${PORT}`);
+    if (PANEL_ORIGIN) {
+      console.log(`  控制台:  ${PANEL_ORIGIN}/panel（经受信任的 HTTPS 代理）`);
+    } else if (LOOPBACK_BIND) {
+      console.log(`  控制台:  http://${bind}:${PORT}/panel`);
+    } else {
+      console.log('  控制台:  未启用（本实例仅提供只读图文层）');
+    }
+    if (LOOPBACK_BIND) console.log(`  图文层:  http://${bind}:${PORT}/overlay   (OBS 浏览器源)`);
+    else console.log('  图文层:  请使用已配置的允许主机访问 /overlay');
+    scheduleAutoClear();
+  });
+}
+start().catch((err) => {
+  console.error('[server]', err);
+  process.exitCode = 1;
 });
